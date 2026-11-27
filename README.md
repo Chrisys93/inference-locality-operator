@@ -11,7 +11,43 @@ delete on expiry). See [ARCHITECTURE.md](ARCHITECTURE.md) for the design and the
 the environment and order of work. The workload and evaluation come from
 [code-doc-assistant](https://github.com/Chrisys93/code-doc-assistant).
 
-**Status (2026-11-24):** simulator baseline run; `PrefixAffinityPolicy` controller and `bucket-affinity-scorer` (EPP plugin, `epp/`) implemented; rebalancing moves the busiest buckets using the scorer's counts, compared with index-order moves on the simulators. Next: warming a bucket's new owner, then the GPU measurement.
+**Status (2026-11-27):** `PrefixAffinityPolicy` controller and `bucket-affinity-scorer` (EPP plugin, `epp/`) implemented; rebalancing compared on simulators and on a GPU with two vLLM replicas (results below). Built, not yet measured: warming a moved bucket's new owner before its requests follow (scorer option `warm`), and moves ranked by load against reuse (`rebalance.priority: LoadAndReuse`). Next: the experiments in [EXPERIMENTS.md](EXPERIMENTS.md), with answer quality reported for each.
+
+## Results so far
+
+Early evidence from one 12 GB GPU: two vLLM replicas (Phi-3.5-mini, 4-bit AWQ), a Zipf workload of 1,500 requests
+at concurrency 16 with ~1,800-token prompts, prefix caches emptied and the router restarted before every run.
+Three arms: the stock llm-d router (R1), bucket ownership with index-order moves, and bucket ownership moving the
+busiest bucket that fits. Two runs per arm and offset; means shown (run `gpu-rebalance-002`, 2026-11-25).
+
+| | offset | busiest replica | cached prompt tokens | p50 | requests/s | moves per run |
+|---|---|---|---|---|---|---|
+| R1 stock router | 1 / 8 | 50% / 51% | 49% / 50% | 4.0 / 3.9 s | 3.12 / 3.99 | - |
+| Bucket ownership, index order | 1 / 8 | 68% / 61% | 61% / 60% | 3.6 / 3.5 s | 3.66 / 4.44 | 0-16 / 24-32 |
+| Bucket ownership, busiest that fits | 1 / 8 | 52% / 53% | 63% / 62% | 3.4 / 3.5 s | 4.02 / 4.63 | 2-3 / 5-12 |
+
+What this shows:
+
+- **Routing by bucket ownership** served 12-14 points more prompt tokens from cache than the stock router, which
+  balances load but splits documents across replicas.
+- **Moving the busiest bucket that fits** balanced load as well as the stock router (52-53% on the busiest
+  replica) with a fifth to a tenth of the moves index order needed, and gave the most requests per second:
+  +29% over R1 at offset 1 and +16% at offset 8.
+- **Tail latency did not improve**: p95 was 6.4-6.8 s against R1's 5.8-7.4 s in runs without router restarts.
+
+Caveats: two runs per cell on a single-node cluster. The router pod restarted during some runs, failing 0-43 of
+1,500 requests in 6 of the 12 runs across all arms, which also inflates those runs' p95. One index-order run
+recorded no moves although its replica was overloaded; this is still to be looked into.
+
+On simulators beforehand (run `rebalance-004`, 2026-11-24; 12,000 requests), moving the busiest buckets that fit
+settled an overloaded replica in one interval with 3-4 moves, against 32-36 moves in index order. The simulators'
+latencies are configured, so that comparison shows that relief happened, not how much a GPU gains.
+
+Method, full tables and what is not yet built are in [ARCHITECTURE.md](ARCHITECTURE.md); the next experiments
+(convergence after a popularity shift, warming, replication, similar wording with different context, and unlike
+hardware) are in [EXPERIMENTS.md](EXPERIMENTS.md), and how they relate to published work in
+[RELATED_WORK.md](RELATED_WORK.md). To reproduce: `hack/gpu/run-gpu.sh` and
+`hack/sim-baseline/run-rebalance.sh`.
 
 ## Getting Started
 
