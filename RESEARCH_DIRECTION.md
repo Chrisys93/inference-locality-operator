@@ -73,7 +73,7 @@ locality estimates cost load and correctness.
    stay at 100%; the interesting results are false locality under the byte-prefix key and what the context keys recover.
 3. **Weeks 3-5: E1 and E2 (convergence after a popularity shift, warming the new owner).** These answer the tail-latency
    gap that gpu-rebalance-002 left open.
-4. **Week 1, in parallel and small: the two upstream contacts below.** If #5442 is accepted and the traces are
+4. **Week 1, in parallel and small: the upstream contacts below (#5442; #5010 if it is triaged).** If #5442 is accepted and the traces are
    public, run the replay (weeks 4-6). If not, drop it: nothing else depends on it.
 5. **Weeks 6-8: write-up.** A short paper on context-correct placement (E4 with E1/E2 as supporting evidence), and a
    talk-sized version for the llm-d community.
@@ -82,7 +82,7 @@ locality estimates cost load and correctness.
 
 | # | Where | What | Size | Why it fits | Status (2026-12-07) |
 |---|---|---|---|---|---|
-| 1 | [llm-d/llm-d-router #4996](https://github.com/llm-d/llm-d-router/issues/4996) | Make the `estimate` token backend honour `truncate_prompt_tokens`, so the approximate index records only what the engine computes; the reporter's unit test is the acceptance test | S-M | Index accuracy is the false-locality question in miniature | Open, unassigned, needs triage, 2 comments; ask the reporter first whether they plan a fix |
+| 1 | [llm-d/llm-d-router #4996](https://github.com/llm-d/llm-d-router/issues/4996) | **Not ours to fix** (corrected the same evening): the reporter offered in the issue to open the PR once maintainers pick an option, and a contributor who self-assigned it unassigned to leave it to them. Nothing in this repository fixes it either: the bucket scorer is a separate plugin and does not touch the approximate-prefix producer. Use it instead as a fault-injection arm for E1/E4 (a residency estimate that records prefixes the engine never computed) and cite it as motivation | - | A documented case of a wrong locality estimate evicting a real tenant's entry | Open, needs triage; the reporter's fix pending |
 | 2 | [llm-d/llm-d-router #5010](https://github.com/llm-d/llm-d-router/issues/5010) | Contract and conformance test for KV events translated into vLLM's format | M | Measurement and contracts, and it is how a non-vLLM engine joins precise scoring | Open, unassigned, needs triage, no comments |
 | 3 | [vllm-project/semantic-router #5442](https://github.com/vllm-project/semantic-router/issues/5442) | A comment offering a residency-oracle arm for the replay subin9 proposed (draft below) | S, then M | The bucket map is a residency model; this is the bridge | Open, needs acceptance, **stale since today** |
 | 4 | [vllm-project/router #294](https://github.com/vllm-project/router/issues/294) | Review comment: an evaluation scenario for the residency contract (popularity shift, false locality), not code | S | The scenarios exist here (E1, E4) | Open, assigned to two people |
@@ -98,6 +98,17 @@ locality estimates cost load and correctness.
 > serve as a "measured residency" arm between session identity and the true-residency oracle: how far does a router-side
 > estimate get towards the oracle? If the #5357 traces can be shared, I can run that arm offline and report cost, cache
 > hits and model switches against the other arms. Happy to follow the Workgroup's lead on scope.
+
+## Now, or engineering for ever? (added the same evening)
+
+Not now-or-never, but not open-ended either. The line becomes research the moment it has a falsifiable question with
+a measured answer nobody else has; E4 (false locality under byte-prefix keys, and what context keys recover) is that
+question, and the engineering it needs is bounded: the restart fix, the no-moves bug and three runs per cell, about
+two weeks. Iterating on the operator beyond that is what would keep it engineering. The window is set by upstream:
+llm-d's precise prefix scorer, the vLLM router's residency contract (#294) and the semantic router's cache-aware
+selection (#5442) are all moving, and once one of them ships proactive or context-keyed placement the novelty is
+gone. So: start E4 now, with a stop rule. If four weeks from now E4 shows no false-locality cost worth recovering on
+this setup, write that up as a negative result and move to proposal 2 or to the semantic side; do not keep tuning.
 
 ## Research proposals
 
