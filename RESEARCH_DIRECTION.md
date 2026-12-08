@@ -84,20 +84,21 @@ locality estimates cost load and correctness.
 |---|---|---|---|---|---|
 | 1 | [llm-d/llm-d-router #4996](https://github.com/llm-d/llm-d-router/issues/4996) | **Not ours to fix** (corrected the same evening): the reporter offered in the issue to open the PR once maintainers pick an option, and a contributor who self-assigned it unassigned to leave it to them. Nothing in this repository fixes it either: the bucket scorer is a separate plugin and does not touch the approximate-prefix producer. Use it instead as a fault-injection arm for E1/E4 (a residency estimate that records prefixes the engine never computed) and cite it as motivation | - | A documented case of a wrong locality estimate evicting a real tenant's entry | Open, needs triage; the reporter's fix pending |
 | 2 | [llm-d/llm-d-router #5010](https://github.com/llm-d/llm-d-router/issues/5010) | Contract and conformance test for KV events translated into vLLM's format | M | Measurement and contracts, and it is how a non-vLLM engine joins precise scoring | Open, unassigned, needs triage, no comments |
-| 3 | [vllm-project/semantic-router #5442](https://github.com/vllm-project/semantic-router/issues/5442) | A comment offering a residency-oracle arm for the replay subin9 proposed (draft below) | S, then M | The bucket map is a residency model; this is the bridge | Open, needs acceptance, **stale since today** |
+| 3 | [vllm-project/semantic-router #5442](https://github.com/vllm-project/semantic-router/issues/5442) | The residency bound the thread asked for, then the policy arms (`research/residency-replay/`) | M | Residency estimates against truth: the operator's question, one layer up | Open, needs acceptance, stale since 2026-12-07; first measurement done 2026-12-08 |
 | 4 | [vllm-project/router #294](https://github.com/vllm-project/router/issues/294) | Review comment: an evaluation scenario for the residency contract (popularity shift, false locality), not code | S | The scenarios exist here (E1, E4) | Open, assigned to two people |
 | 5 | This repository | E4 workload generator and exact-match checker; context-ID and context-embedding key arms | M | The main research result | Not started |
 | 6 | This repository | Router-restart fix; the no-moves bug; three runs per cell | S-M | Makes every later result credible | Known since 2026-11-25 |
 
-### Draft comment for #5442 (fill in the bracketed parts; nothing in it should claim more than the repository shows)
+### #5442: first measurement done (2026-12-08)
 
-> On subin9's replay: I can contribute one arm. I work on a Kubernetes operator with an llm-d endpoint-picker scorer
-> that keeps an explicit map of which replica owns which prefix bucket and moves ownership when a replica is overloaded
-> ([link to repository]). On one GPU with two vLLM replicas it served 12-14 points more prompt tokens from cache than
-> the stock router at the same load balance ([link to results]). The map is a residency estimate with an age, so it could
-> serve as a "measured residency" arm between session identity and the true-residency oracle: how far does a router-side
-> estimate get towards the oracle? If the #5357 traces can be shared, I can run that arm offline and report cost, cache
-> hits and model switches against the other arms. Happy to follow the Workgroup's lead on scope.
+The draft that offered the bucket map as an arm is superseded. The thread had already agreed what it needs (current
+routing with the #3412 cache-loss term against a residency-aware oracle, under self-hosted eviction and worker churn),
+and the issue's author had not posted numbers since 2026-11-07. `research/residency-replay/` measures the bound on
+that comparison: on the #5357 traces, the Router's own-history estimate of the cached prefix against true residency
+under a vLLM-style cache, KV-aware placement, worker restarts and rising load. Result: 2-5% of input tokens mis-estimated
+depending on load, and the "too optimistic" part (evicted prefixes of active sessions) grows with load; remembering only
+a stream's last model costs about 11% on its own. Next: validate the cache model against real vLLM KV events on one
+GPU, then the policy arms. The comment to post is in the session notes, not here.
 
 ## Now, or engineering for ever? (added the same evening)
 
