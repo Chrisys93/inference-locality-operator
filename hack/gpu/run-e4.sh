@@ -10,11 +10,18 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 export PROMPTS=facts DOC_WORDS=${DOC_WORDS:-100} REQUESTS=${REQUESTS:-600} CONCURRENCY=${CONCURRENCY:-8} MAX_TOKENS=16
 export REPEATS=${REPEATS:-3} OFFSETS=${OFFSETS:-1} ARMS=${ARMS:-"R1 R2s-load R2s-ctx"}
 trap 'kubectl -n ilo-gpu scale statefulset vllm --replicas=0' EXIT
+# Attention kernels: ATTENTION_BACKEND empty = vLLM chooses for the GPU (default); set (e.g. FLASH_ATTN) to pin it with
+# --attention-backend. Applied to the StatefulSet before the replicas start, so every arm and run gets the same one;
+# a pin left by an earlier run is removed when ATTENTION_BACKEND is empty. engine_info.py records the backend
+# actually used (from each replica's start-up log) in <dir>/engine.json, and analyze-gpu.py prints it.
+kubectl -n ilo-gpu get statefulset vllm -o json | python3 -I "$HERE/pin-attention.py" "${ATTENTION_BACKEND:-}" \
+  | kubectl replace -f - > /dev/null || echo "WARNING: attention backend setting not applied" >&2
 kubectl -n ilo-gpu scale statefulset vllm --replicas=2
 for cond in long:350 short:40; do
   for try in $(seq 1 "${TRIES:-3}"); do
     dir=$OUT-${cond%%:*}; (( try > 1 )) && dir=$dir-try$try
     "$HERE/wait-replicas.sh" || exit 1
+    mkdir -p "$dir"; python3 -I "$HERE/engine_info.py" --namespace ilo-gpu --selector app=vllm-pool --out "$dir/engine.json"
     PREAMBLE_WORDS=${cond##*:} "$HERE/run-gpu.sh" "$dir" && ok=1 || ok=0
     python3 -I "$HERE/analyze-gpu.py" "$dir"
     [ $ok = 1 ] && break

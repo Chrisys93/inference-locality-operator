@@ -7,6 +7,9 @@
 # costs ~0.375 MiB of KV cache at fp16: 0.38 would leave less than one 4,096-token context, which vLLM refuses. Two
 # replicas take 10.0 GiB; Windows keeps 0.9-1.7 GB.
 #
+# Attention kernels: not set here, so vLLM chooses for the GPU at start-up. run-e4.sh can pin one (ATTENTION_BACKEND,
+# via pin-attention.py) and records the one used from each replica's log (engine_info.py -> <results>/engine.json).
+#
 # OrderedReady: vllm-1 starts only once vllm-0 serves, so the two loads never overlap (host RAM, and the second
 # replica's free-memory check must see the first one's share already taken).
 apiVersion: v1
