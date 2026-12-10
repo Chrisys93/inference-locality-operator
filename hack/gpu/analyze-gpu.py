@@ -36,6 +36,19 @@ def intervals(status):
     return out
 
 
+def engine_lines(d):
+    """Attention backend each replica ran with (hack/gpu/engine_info.py, recorded before the runs)."""
+    p = d / "engine.json"
+    if not p.exists():
+        return ["Attention backend: not recorded.", ""]
+    info = json.loads(p.read_text())
+    g = info.get("gpu") or {}
+    es = ", ".join(f"{e['pod']} {e['attention_backend']} ({e['choice']}, KV {e['kv_cache_dtype']})"
+                   for e in info.get("engines", []))
+    return [f"Attention backend: {es or 'no replicas found'}" + (f"; GPU {g['name']} (sm {g['compute_capability']})" if g else "")
+            + " (engine.json).", ""]
+
+
 def main(d):
     d = pathlib.Path(d)
     rows = []
@@ -95,7 +108,7 @@ def main(d):
     keys = ["busiest_share", "busiest_share_2nd_half", "cached_share", "correct", "lat_p50", "lat_p95", "req_per_s", "moves",
             "hot_intervals", "queue_s_per_req"]
     out = ["# Routing and rebalancing on the GPU (two vLLM replicas, lightest tier)", "",
-           "## Per run", "", "| " + " | ".join(rows[0]) + " |", "|" + "---|" * len(rows[0])]
+           *engine_lines(d), "## Per run", "", "| " + " | ".join(rows[0]) + " |", "|" + "---|" * len(rows[0])]
     out += ["| " + " | ".join(str(v) for v in r.values()) + " |" for r in rows]
     out += ["", "## Per arm and offset: mean over runs (min-max)", "",
             "| arm, offset | runs | " + " | ".join(keys) + " |", "|---|---|" + "---|" * len(keys)]
@@ -106,7 +119,9 @@ def main(d):
             cells.append(f"{round(statistics.mean(vals), 3)} ({min(vals)}-{max(vals)})" if vals else "-")
         out.append(f"| {arm} | {len(rs)} | " + " | ".join(cells) + " |")
     (d / "summary.md").write_text("\n".join(out) + "\n")
-    (d / "summary.json").write_text(json.dumps({"runs": rows}, indent=1))
+    eng = d / "engine.json"
+    (d / "summary.json").write_text(json.dumps({"runs": rows, "engine": json.loads(eng.read_text()) if eng.exists() else None},
+                                               indent=1))
     print("\n".join(out))
 
 
