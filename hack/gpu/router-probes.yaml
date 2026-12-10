@@ -1,0 +1,14 @@
+# Probes for the single router pod that tolerate a stalled node; run-gpu.sh applies them after every helm upgrade, in
+# every arm (the chart v1.0.0 has no values for them). Stock, Envoy's readiness allows one failure with a 1 s timeout
+# and the EPP's probes time out after 1 s: a stall of this single-node cluster removes the only router from its Service
+# (connections refused) or restarts it (empty prefix index). Reproduced 2026-12-10 by freezing the processes: Envoy for
+# 8 s, EPP for 40 s. A router that is really down still shows, as failed requests and in <job>.router.json.
+spec:
+  template:
+    spec:
+      containers:
+        - name: envoy-proxy
+          readinessProbe: { timeoutSeconds: 10, periodSeconds: 10, failureThreshold: 6 }
+        - name: epp
+          livenessProbe: { timeoutSeconds: 10, periodSeconds: 10, failureThreshold: 12 }
+          readinessProbe: { timeoutSeconds: 10, periodSeconds: 5, failureThreshold: 12 }

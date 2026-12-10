@@ -48,6 +48,7 @@ def main(d):
         if not reqs:
             continue
         lat = [r["latency"] for r in ok]
+        checked = [r for r in ok if r.get("expected") is not None]   # E4 facts prompts: answers checked per context
         prompt = sum(r.get("prompt_tokens") or 0 for r in ok)
         cached = sum(r.get("cached_tokens") or 0 for r in ok)
         span = max(r["t0"] + r["latency"] for r in reqs) - min(r["t0"] for r in reqs)
@@ -76,6 +77,7 @@ def main(d):
             "busiest_share": round(max(v["requests"] for v in vl) / total, 3) if vl else None,
             "busiest_share_2nd_half": round(statistics.mean(last), 3) if last else None,
             "cached_share": round(cached / prompt, 3) if prompt else None,
+            "correct": round(sum(bool(r.get("correct")) for r in checked) / len(checked), 3) if checked else None,
             "lat_p50": round(pct(lat, 0.5), 2),
             "lat_p95": round(pct(lat, 0.95), 2),
             "req_per_s": round(len(ok) / span, 2) if span else None,
@@ -90,7 +92,7 @@ def main(d):
     for r in rows:
         arms["-".join(r["run"].split("-")[1:-1])].append(r)  # arm and offset
 
-    keys = ["busiest_share", "busiest_share_2nd_half", "cached_share", "lat_p50", "lat_p95", "req_per_s", "moves",
+    keys = ["busiest_share", "busiest_share_2nd_half", "cached_share", "correct", "lat_p50", "lat_p95", "req_per_s", "moves",
             "hot_intervals", "queue_s_per_req"]
     out = ["# Routing and rebalancing on the GPU (two vLLM replicas, lightest tier)", "",
            "## Per run", "", "| " + " | ".join(rows[0]) + " |", "|" + "---|" * len(rows[0])]

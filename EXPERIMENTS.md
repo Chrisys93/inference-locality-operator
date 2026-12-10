@@ -109,6 +109,14 @@ Arms for E4: byte-prefix key (now), context-ID key, context-embedding key; layou
 the byte-prefix key, R2s-hybrid is the safeguard against false locality at the placement level: a bucket that is
 busy because of a shared template has a low cached share, so it moves first and costs no warm cache.
 
+**Status (2026-12-10): pipeline ready, no result yet.** Arm R2s-ctx keys buckets by the `x-context-id` header (scorer
+parameter `keyHeader`); `PREAMBLE_WORDS` sets the template's length. An offline check of the
+buckets (`research/e4/offline_buckets.py`) and a 60-request smoke run per arm exercised the pipeline end to end
+(results not published). R1 lost 7
+requests to refused connections; the router's probes are now relaxed for every arm (`hack/gpu/router-probes.yaml`).
+Next: three runs per arm with the long template, and with the short one as control. The context-embedding arm is not
+built.
+
 ## E5 Heterogeneity: hardware, precision, models
 
 Exact reuse assumes the same model on the same numerics. Across GPU types, kernels or precisions the same model gives

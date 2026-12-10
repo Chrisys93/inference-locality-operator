@@ -12,6 +12,10 @@ each document states its own facts (port, owner, region, codename) among filler 
 every document, and each answer is checked against its own document's fact (record fields "expected", "correct").
 LAYOUT puts the context first (default) or the question first; WORDING asks the questions in one fixed wording
 ("identical", default), in one of several paraphrases ("paraphrase"), or mixes in unrelated questions ("mixed").
+PREAMBLE_WORDS sets the shared template's length (default 40 filler words, about 300 bytes): longer than the router's
+bucket key (2,048 bytes), every prompt shares its key whatever its document, the false-locality condition of E4.
+CONTEXT_HEADER=1 sends each request's document as an x-context-id header ("service-<d>"), the context identity an
+application knows (the retrieved document's ID), for the context-key arm.
 
 Arrivals: closed loop by default (CONCURRENCY workers, each sending its next request when the last one returns); with
 RATE > 0, open loop: requests are sent at Poisson arrival times of RATE per second, whatever the service's speed (up to
@@ -35,7 +39,7 @@ WORKLOAD = os.environ.get("WORKLOAD", "zipf")
 REQUESTS = int(os.environ.get("REQUESTS", "1500"))
 CONCURRENCY = int(os.environ.get("CONCURRENCY", "6"))
 DOCS = int(os.environ.get("DOCS", "32"))
-DOC_WORDS = int(os.environ.get("DOC_WORDS", "300"))
+DOC_WORDS = int(os.environ.get("DOC_WORDS") or "300")
 HOT_OFFSET = int(os.environ.get("HOT_OFFSET") or "0")  # zipf: document (rank + HOT_OFFSET) % DOCS is the rank-th most popular
 ZIPF_S = float(os.environ.get("ZIPF_S", "1.2"))
 MAX_TOKENS = int(os.environ.get("MAX_TOKENS") or "16")  # unset or empty: 16
@@ -49,6 +53,8 @@ MAX_INFLIGHT = int(os.environ.get("MAX_INFLIGHT") or "64")
 PROMPTS = os.environ.get("PROMPTS") or "rag"           # rag | facts
 LAYOUT = os.environ.get("LAYOUT") or "context_first"   # facts: context_first | question_first
 WORDING = os.environ.get("WORDING") or "identical"     # facts: identical | paraphrase | mixed
+PREAMBLE_WORDS = int(os.environ.get("PREAMBLE_WORDS") or "40")  # facts: the shared template's filler words
+CONTEXT_HEADER = (os.environ.get("CONTEXT_HEADER") or "0") == "1"  # send x-context-id: service-<doc>
 
 METRIC_NAMES = (
     "vllm:prefix_cache_hits_total",
@@ -107,7 +113,7 @@ def build_docs():
     preamble = "You are a code documentation assistant. Answer from the context only. " + words(rng, 60)
     if PROMPTS == "facts":
         preamble = ("You answer questions about a service from its documentation only. Reply with the value asked "
-                    "for and nothing else. ") + words(rng, 40)
+                    "for and nothing else. ") + words(rng, PREAMBLE_WORDS)
         docs = []
         for d in range(DOCS):
             facts = [stmt.format(v=fact_values(d)[a]) for a, (stmt, _) in FACTS.items()]
@@ -227,8 +233,10 @@ def send(rng, i, sched=None):
     if PROMPTS == "facts":
         req_body["temperature"] = 0  # answers are compared, so decoding is greedy
     body = json.dumps(req_body).encode()
-    req = urllib.request.Request(f"{TARGET}/v1/chat/completions", data=body,
-                                 headers={"Content-Type": "application/json"})
+    headers = {"Content-Type": "application/json"}
+    if CONTEXT_HEADER:
+        headers["x-context-id"] = f"service-{doc}"
+    req = urllib.request.Request(f"{TARGET}/v1/chat/completions", data=body, headers=headers)
     t0 = time.time()
     rec = {"type": "req", "i": i, "doc": doc, "t0": t0}
     if PROMPTS == "facts":
@@ -261,7 +269,8 @@ def send(rng, i, sched=None):
 def main():
     emit({"type": "start", "arm": ARM, "workload": WORKLOAD, "hot_offset": HOT_OFFSET, "requests": REQUESTS,
           "concurrency": CONCURRENCY, "rate": RATE,
-          "prompts": PROMPTS, "layout": LAYOUT, "wording": WORDING,
+          "prompts": PROMPTS, "layout": LAYOUT, "wording": WORDING, "preamble_words": PREAMBLE_WORDS,
+          "context_header": CONTEXT_HEADER,
           "docs": DOCS, "doc_words": DOC_WORDS, "zipf_s": ZIPF_S, "seed": SEED, "target": TARGET, "t": time.time()})
     scrape()
     if RATE > 0:

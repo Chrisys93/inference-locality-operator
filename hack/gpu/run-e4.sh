@@ -1,0 +1,22 @@
+#!/usr/bin/env bash
+# E4 unattended (EXPERIMENTS.md): the three arms with a shared template longer than the bucket key (false locality) and
+# a short one (control), REPEATS runs each, then the replicas scaled to 0. A condition stopped by a replica restart is
+# started again in a new directory, up to TRIES times. Documents of ~550 tokens: after the long template (1,706 tokens)
+# a replica's KV cache (5,976) holds 7-8 of the 32.
+#   hack/gpu/run-e4.sh results/e4-001        # writes results/e4-001-{long,short}[-tryN]
+set -uo pipefail
+OUT=${1:?results prefix}
+HERE=$(cd "$(dirname "$0")" && pwd)
+export PROMPTS=facts DOC_WORDS=${DOC_WORDS:-100} REQUESTS=${REQUESTS:-600} CONCURRENCY=${CONCURRENCY:-8} MAX_TOKENS=16
+export REPEATS=${REPEATS:-3} OFFSETS=${OFFSETS:-1} ARMS=${ARMS:-"R1 R2s-load R2s-ctx"}
+trap 'kubectl -n ilo-gpu scale statefulset vllm --replicas=0' EXIT
+kubectl -n ilo-gpu scale statefulset vllm --replicas=2
+for cond in long:350 short:40; do
+  for try in $(seq 1 "${TRIES:-3}"); do
+    dir=$OUT-${cond%%:*}; (( try > 1 )) && dir=$dir-try$try
+    "$HERE/wait-replicas.sh" || exit 1
+    PREAMBLE_WORDS=${cond##*:} "$HERE/run-gpu.sh" "$dir" && ok=1 || ok=0
+    python3 -I "$HERE/analyze-gpu.py" "$dir"
+    [ $ok = 1 ] && break
+  done
+done

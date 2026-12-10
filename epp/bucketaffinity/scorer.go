@@ -53,6 +53,10 @@ type Parameters struct {
 	Warm bool `json:"warm,omitempty"`
 	// WarmPrompts is how many prompts are kept per bucket (default 4).
 	WarmPrompts int `json:"warmPrompts,omitempty"`
+	// KeyHeader, when set, names a request header whose whole value is the bucket key (EXPERIMENTS.md E4: a context
+	// identity, such as the retrieved document's ID, supplied by the application). A request without the header falls
+	// back to the prompt's first prefixBytes bytes. Empty: the byte-prefix key for every request.
+	KeyHeader string `json:"keyHeader,omitempty"`
 }
 
 // Scorer scores the owner of the request's bucket 1 and every other replica 0.
@@ -61,6 +65,7 @@ type Scorer struct {
 	current   atomic.Pointer[buckets.Map]
 	stats     *stats
 	warm      *warmer // nil: moves take effect at once
+	keyHeader string  // lower case; empty: byte-prefix key
 }
 
 // Factory builds the plugin from its parameters and starts watching the map ConfigMap.
@@ -78,6 +83,7 @@ func Factory(name string, raw *json.Decoder, handle fwkplugin.Handle) (fwkplugin
 		p.Namespace = ownNamespace()
 	}
 	s := New(name, handle.Metrics())
+	s.SetKeyHeader(p.KeyHeader)
 	if p.Warm {
 		s.EnableWarming(p.WarmPrompts, handle.Metrics())
 	}
@@ -116,10 +122,38 @@ func (s *Scorer) SetMap(m *buckets.Map) {
 // Map returns the map in use, nil when none has been read.
 func (s *Scorer) Map() *buckets.Map { return s.current.Load() }
 
-// bucketOf returns the request's bucket and its owner under m.
+// SetKeyHeader keys buckets by the named request header's value (empty: by the prompt's leading bytes).
+func (s *Scorer) SetKeyHeader(h string) { s.keyHeader = strings.ToLower(strings.TrimSpace(h)) }
+
+// bucketOf returns the request's bucket and its owner under m, with the byte-prefix key.
 func bucketOf(m *buckets.Map, req *fwksched.InferenceRequest) (bucket int, owner string, ok bool) {
+	return bucketByKey(m, req, "")
+}
+
+// headerValue returns the value of header h (lower case), whatever the case it arrived in.
+func headerValue(headers map[string]string, h string) string {
+	if v, ok := headers[h]; ok {
+		return v
+	}
+	for k, v := range headers {
+		if strings.EqualFold(k, h) {
+			return v
+		}
+	}
+	return ""
+}
+
+// bucketByKey returns the request's bucket and its owner under m: keyed by header h's whole value when h is set and
+// the request carries it, otherwise by the prompt's first m.PrefixBytes bytes.
+func bucketByKey(m *buckets.Map, req *fwksched.InferenceRequest, h string) (bucket int, owner string, ok bool) {
 	if m == nil || req == nil {
 		return 0, "", false
+	}
+	if h != "" {
+		if v := headerValue(req.Headers, h); v != "" {
+			b := buckets.Key(v, len(v), m.Buckets)
+			return b, m.Owners[b], true
+		}
 	}
 	text, ok := PromptText(req.Body)
 	if !ok {
@@ -135,7 +169,7 @@ func (s *Scorer) Score(
 	_ context.Context, req *fwksched.InferenceRequest, endpoints []fwksched.Endpoint,
 ) map[fwksched.Endpoint]float64 {
 	scores := make(map[fwksched.Endpoint]float64, len(endpoints))
-	b, owner, ok := bucketOf(s.current.Load(), req)
+	b, owner, ok := bucketByKey(s.current.Load(), req, s.keyHeader)
 	if ok && s.warm != nil {
 		s.warm.noteEndpoints(endpoints)
 		owner = s.warm.route(b, owner, endpoints)
@@ -156,7 +190,7 @@ func (s *Scorer) ResponseBody(
 	if resp == nil || !resp.EndOfStream {
 		return
 	}
-	b, owner, ok := bucketOf(s.current.Load(), req)
+	b, owner, ok := bucketByKey(s.current.Load(), req, s.keyHeader)
 	if !ok {
 		return
 	}

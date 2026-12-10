@@ -67,6 +67,49 @@ func TestSamePrefixSameBucket(t *testing.T) {
 	}
 }
 
+func TestHeaderKeyFollowsContextNotWording(t *testing.T) {
+	m, _ := buckets.Assign(nil, []string{"a", "b"}, 64, 32)
+	template := "a shared template longer than the thirty-two byte key, then "
+	withID := func(text, id string) *fwksched.InferenceRequest {
+		r := chat(text)
+		r.Headers = map[string]string{"X-Context-Id": id}
+		return r
+	}
+	// byte-prefix key: every prompt shares the template's bucket, whatever its context (false locality)
+	b1, _, _ := bucketOf(m, chat(template+"document 1"))
+	b2, _, _ := bucketOf(m, chat(template+"document 2"))
+	if b1 != b2 {
+		t.Fatalf("byte-prefix key: same template gave buckets %d and %d", b1, b2)
+	}
+	// header key: the bucket follows the context identity, not the wording
+	c1, _, _ := bucketByKey(m, withID(template+"document 1", "service-1"), "x-context-id")
+	c1b, _, _ := bucketByKey(m, withID("other wording entirely", "service-1"), "x-context-id")
+	if c1 != c1b {
+		t.Fatalf("header key: one context gave buckets %d and %d", c1, c1b)
+	}
+	seen := map[int]bool{}
+	for d := 0; d < 32; d++ {
+		b, _, _ := bucketByKey(m, withID(template, "service-"+strconv.Itoa(d)), "x-context-id")
+		seen[b] = true
+	}
+	if len(seen) < 16 {
+		t.Fatalf("header key: 32 contexts fell into only %d buckets", len(seen))
+	}
+	// no header: the byte-prefix key
+	if b, _, _ := bucketByKey(m, chat(template+"document 1"), "x-context-id"); b != b1 {
+		t.Fatalf("without the header: bucket %d, byte-prefix key gives %d", b, b1)
+	}
+	// the scorer uses its configured header
+	s := New("", nil)
+	s.SetKeyHeader("X-Context-Id")
+	s.SetMap(m)
+	a, bEnd := endpoint("a"), endpoint("b")
+	got := s.Score(context.Background(), withID(template, "service-1"), []fwksched.Endpoint{a, bEnd})
+	if got[map[string]fwksched.Endpoint{"a": a, "b": bEnd}[m.Owners[c1]]] != 1 {
+		t.Fatalf("scorer did not prefer the context's owner %s: %v", m.Owners[c1], got)
+	}
+}
+
 func TestPromptText(t *testing.T) {
 	completions := &fwkrh.CompletionsRequest{Prompt: fwkrh.Prompt{Raw: "hi"}}
 	if s, ok := PromptText(&fwkrh.InferenceRequestBody{Completions: completions}); !ok || s != "hi" {

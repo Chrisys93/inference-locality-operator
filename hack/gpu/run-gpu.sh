@@ -3,6 +3,11 @@
 #   R1         stock llm-d router (queue, KV-cache and prefix-cache scorers); the operator does not move buckets
 #   R2s-index  bucket-affinity-scorer, strict; buckets move in index order (policy without scorerMetrics)
 #   R2s-load   bucket-affinity-scorer, strict; the busiest bucket that fits moves first (scorerMetrics set)
+#   R2s-ctx    as R2s-load, but buckets keyed by the request's context identity (x-context-id header) instead of the
+#              prompt's first 2,048 bytes (EXPERIMENTS.md E4; router-values-r2-strict-ctx.yaml)
+# E4 (PROMPTS=facts): PREAMBLE_WORDS sets the shared template's length (over ~330 words it outgrows the 2,048-byte key:
+# false locality); every arm gets the same requests, all carrying x-context-id (CONTEXT_HEADER=1), which only
+# R2s-ctx reads.
 # WORKLOAD (zipf, shift; EXPERIMENTS.md), closed loop or open loop at RATE. Zipf: HOT_OFFSET picks which documents are popular and so how skewed the map's start is (offset 1: ~82%
 # of requests on vllm-0). Before each run: both replicas' prefix caches emptied (POST /reset_prefix_cache, vLLM dev
 # mode; the replicas stay loaded, since a reload from disk took ~10 min on this machine), the router restarted (empty
@@ -26,6 +31,9 @@ RATE=${RATE:-}           # requests/s, open loop (Poisson); empty = closed loop 
 PROMPTS=${PROMPTS:-rag}  # rag | facts (EXPERIMENTS.md E4: checkable answers)
 LAYOUT=${LAYOUT:-context_first}
 WORDING=${WORDING:-identical}
+PREAMBLE_WORDS=${PREAMBLE_WORDS:-40}
+DOC_WORDS=${DOC_WORDS:-300}
+CONTEXT_HEADER=${CONTEXT_HEADER:-1}
 OFFSETS=${OFFSETS:-"1 8"}
 ARMS=${ARMS:-"R1 R2s-index R2s-load"}
 JOB_TIMEOUT=${JOB_TIMEOUT:-900s}
@@ -36,18 +44,48 @@ LOG="$OUT/run.log"
 log() { echo "$(date -u +%FT%TZ) $*" | tee -a "$LOG"; }
 
 ROUTER=""
-set_router() {  # R1 | R2s; helm upgrade only when it changes
+set_router() {  # R1 | R2s | R2c (strict, context key); helm upgrade only when it changes
   [ "$ROUTER" = "$1" ] && return 0
   local extra=()
   [ "$1" = R2s ] && extra=(-f "$HERE/router-values-r2-strict.yaml")
+  [ "$1" = R2c ] && extra=(-f "$HERE/router-values-r2-strict.yaml" -f "$HERE/router-values-r2-strict-ctx.yaml")
   helm upgrade router $CHART --version v1.0.0 -n $NS -f "$HERE/router-values.yaml" "${extra[@]}" \
-    --wait --timeout 300s >/dev/null || return 1
+    --force-conflicts --wait --timeout 300s >/dev/null || return 1   # Helm 4 refuses fields the patch below owns
+  kubectl -n $NS patch deployment router-epp --patch-file "$HERE/router-probes.yaml" >/dev/null || return 1
+  kubectl -n $NS rollout status deployment/router-epp --timeout=300s >/dev/null || return 1
   ROUTER=$1
+}
+
+router_state() {  # the router pod, its restarts and when it last became ready: the same before and after a clean run
+  kubectl -n $NS get pods -l llm-d-router-gateway=router-epp -o json | python3 -c '
+import json, sys
+print(json.dumps([{"pod": p["metadata"]["name"],
+    "restarts": {c["name"]: c["restartCount"] for c in p["status"].get("containerStatuses", [])},
+    "ready_since": next((c["lastTransitionTime"] for c in p["status"].get("conditions", [])
+                         if c["type"] == "Ready" and c["status"] == "True"), None)}
+    for p in json.load(sys.stdin)["items"] if "deletionTimestamp" not in p["metadata"]]))'
+}
+
+router_answers() {  # the router is reachable: five HTTP answers in a row, whatever the status except a gateway error
+  local ok=0
+  for _ in $(seq 1 60); do
+    if timeout 30 kubectl -n $NS exec vllm-0 -- python3 -c '
+import urllib.error, urllib.request
+try:
+    urllib.request.urlopen("http://router-epp:8081/v1/models", timeout=10).read()
+except urllib.error.HTTPError as e:
+    assert e.code not in (502, 503, 504), e.code' >/dev/null 2>&1; then
+      ok=$((ok + 1)); [ $ok = 5 ] && return 0
+    else
+      ok=0; sleep 2
+    fi
+  done
+  return 1
 }
 
 set_policy() {  # R1: no moves; R2s-index: moves, no counts; R2s-load: moves by counts
   local moves=4 scorer=0
-  case $1 in R1) moves=0 ;; R2s-load) scorer=1 ;; esac
+  case $1 in R1) moves=0 ;; R2s-load|R2s-ctx) scorer=1 ;; esac
   kubectl -n $NS patch prefixaffinitypolicy $POLICY --type merge \
     -p "{\"spec\":{\"rebalance\":{\"maxMovesPerInterval\":$moves}}}" >/dev/null || return 1
   if [ $scorer = 1 ]; then
@@ -137,7 +175,7 @@ replicas_unchanged() {  # stop the whole comparison when a replica restarted or 
 read -r ready0 RESTARTS0 <<<"$(replica_state)"
 [ "$ready0" = 2 ] || { log "STOP: $ready0 of 2 replicas ready at start"; exit 1; }
 kubectl -n $NS create configmap loadgen --from-file="$SIM/loadgen.py" --dry-run=client -o yaml | kubectl apply -f - >/dev/null
-log "start: arms=[$ARMS] repeats=$REPEATS offsets=[$OFFSETS] workload=$WORKLOAD rate=${RATE:-closed} prompts=$PROMPTS layout=$LAYOUT wording=$WORDING requests=$REQUESTS concurrency=$CONCURRENCY max_tokens=$MAX_TOKENS"
+log "start: arms=[$ARMS] repeats=$REPEATS offsets=[$OFFSETS] workload=$WORKLOAD rate=${RATE:-closed} prompts=$PROMPTS layout=$LAYOUT wording=$WORDING preamble_words=$PREAMBLE_WORDS doc_words=$DOC_WORDS context_header=$CONTEXT_HEADER requests=$REQUESTS concurrency=$CONCURRENCY max_tokens=$MAX_TOKENS"
 for off in $OFFSETS; do
 for rep in $(seq 1 "$REPEATS"); do
   arms=$ARMS
@@ -145,9 +183,11 @@ for rep in $(seq 1 "$REPEATS"); do
   for arm in $arms; do
     job="gpu-$(echo $arm | tr 'A-Z' 'a-z')-o$off-$rep"
     replicas_unchanged || exit 1
-    case $arm in R1) set_router R1 ;; *) set_router R2s ;; esac || { log "router switch failed before $job"; continue; }
+    case $arm in R1) set_router R1 ;; R2s-ctx) set_router R2c ;; *) set_router R2s ;; esac || { log "router switch failed before $job"; continue; }
     set_policy "$arm" || { log "policy patch failed before $job"; continue; }
     fresh_start || { log "fresh start failed before $job"; continue; }
+    router_answers || log "WARNING: router not answering steadily before $job; running anyway"
+    router0=$(router_state)
     since=$(date -u +%FT%TZ)
     vllm_counters > "$OUT/$job.vllm-before.jsonl"
     watch_status > "$OUT/$job.status.jsonl" &
@@ -155,7 +195,8 @@ for rep in $(seq 1 "$REPEATS"); do
     kubectl -n $NS delete job "$job" --ignore-not-found >/dev/null
     JOB=$job ARM=$arm TARGET=http://router-epp:8081 WORKLOAD=$WORKLOAD REQUESTS=$REQUESTS CONCURRENCY=$CONCURRENCY \
       SEED=$rep HOT_OFFSET=$off MODEL=$MODEL MAX_TOKENS=$MAX_TOKENS RATE=$RATE \
-      PROMPTS=$PROMPTS LAYOUT=$LAYOUT WORDING=$WORDING envsubst < "$SIM/loadgen-job.yaml.tpl" |
+      PROMPTS=$PROMPTS LAYOUT=$LAYOUT WORDING=$WORDING PREAMBLE_WORDS=$PREAMBLE_WORDS DOC_WORDS=$DOC_WORDS \
+      CONTEXT_HEADER=$CONTEXT_HEADER envsubst < "$SIM/loadgen-job.yaml.tpl" |
       sed "s/namespace: ilo-sim/namespace: $NS/" | kubectl apply -f - >/dev/null
     if kubectl -n $NS wait --for=condition=complete job/"$job" --timeout=$JOB_TIMEOUT >/dev/null; then
       kubectl -n $NS logs job/"$job" > "$OUT/$job.jsonl"
@@ -166,6 +207,9 @@ for rep in $(seq 1 "$REPEATS"); do
       log "FAILED $job"
     fi
     kill $watcher 2>/dev/null
+    router1=$(router_state)
+    echo "{\"before\": ${router0:-null}, \"after\": ${router1:-null}}" > "$OUT/$job.router.json"
+    [ "$router0" = "$router1" ] || log "ROUTER CHANGED during $job (restart or not ready): do not compare this run"
     vllm_counters > "$OUT/$job.vllm.jsonl"
     kubectl -n inference-locality-operator-system logs deploy/inference-locality-operator-controller-manager \
       --since-time="$since" 2>/dev/null | grep -E 'bucket moved|no bucket can move' > "$OUT/$job.moves.log"
