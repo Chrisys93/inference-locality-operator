@@ -11,7 +11,7 @@ router:
     image:
       registry: ilo
       repository: epp-bucket-affinity
-      tag: dev1
+      tag: dev2
       pullPolicy: IfNotPresent
     flags:
       allow-experimental-plugins: true   # the scorer is registered as Alpha

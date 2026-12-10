@@ -29,6 +29,9 @@ spec:
             - { name: PROMPTS, value: "${PROMPTS}" }
             - { name: LAYOUT, value: "${LAYOUT}" }
             - { name: WORDING, value: "${WORDING}" }
+            - { name: PREAMBLE_WORDS, value: "${PREAMBLE_WORDS}" }
+            - { name: DOC_WORDS, value: "${DOC_WORDS}" }
+            - { name: CONTEXT_HEADER, value: "${CONTEXT_HEADER}" }
           volumeMounts:
             - { name: app, mountPath: /app }
           resources:
