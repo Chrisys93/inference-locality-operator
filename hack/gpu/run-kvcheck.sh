@@ -10,6 +10,7 @@
 # Environment: SESSIONS ("10 20 40")  SEEDS ("0 1 2")  CAPACITY (800: --num-gpu-blocks-override; all of it
 # is usable)  RETRIES (2)  STOP_AT (epoch seconds: no new run starts after it; 0 = none)  PLAN_ARGS (extra plan flags)
 #              MANIFEST (vllm-kv.yaml; a copy with another --num-gpu-blocks-override for another cache size)
+#              FREE_GPU (1: at the end, scale to 0 and wait for the pod to go, hack/gpu/free-gpu.sh)
 set -uo pipefail
 OUT="${1:?results dir}"
 NS=ilo-gpu; POD=vllm-kv-0
@@ -86,4 +87,5 @@ for s in $SESSIONS; do
   done
 done
 log "finished"
+[[ "${FREE_GPU:-1}" == "1" ]] && "$HERE/free-gpu.sh" | tee -a "$OUT/driver.log"   # FREE_GPU=0 keeps the engine for another set
 cat "$OUT/summary.md" 2>/dev/null

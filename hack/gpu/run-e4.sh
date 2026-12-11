@@ -10,7 +10,7 @@ OUT=${1:?results prefix}
 HERE=$(cd "$(dirname "$0")" && pwd)
 export PROMPTS=facts DOC_WORDS=${DOC_WORDS:-100} REQUESTS=${REQUESTS:-600} CONCURRENCY=${CONCURRENCY:-8} MAX_TOKENS=16
 export REPEATS=${REPEATS:-3} OFFSETS=${OFFSETS:-1} ARMS=${ARMS:-"R1 R2s-load R2s-ctx"}
-trap 'kubectl -n ilo-gpu scale statefulset vllm --replicas=0' EXIT
+trap '"$(dirname "$0")/free-gpu.sh"' EXIT   # scale to 0 and wait for the pods to be gone
 # Attention kernels: ATTENTION_BACKEND empty = vLLM chooses for the GPU (default); set (e.g. FLASH_ATTN) to pin it with
 # --attention-backend. Applied to the StatefulSet before the replicas start, so every arm and run gets the same one;
 # a pin left by an earlier run is removed when ATTENTION_BACKEND is empty. engine_info.py records the backend
