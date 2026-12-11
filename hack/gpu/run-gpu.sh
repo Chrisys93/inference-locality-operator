@@ -172,6 +172,39 @@ replicas_unchanged() {  # stop the whole comparison when a replica restarted or 
   return 1
 }
 
+# A run that finished cleanly in an earlier try of the same condition (<dir> or <dir>-tryN, N lower) is kept rather
+# than repeated: every run starts from empty prefix caches (fresh_start), so a replica restart after it does not
+# change it. Clean: every request answered 200, the router unchanged, and each replica's request counter after the run
+# at least its counter before (a restart during the run resets it). The reuse is logged and listed in reused.txt.
+# REUSE=0 turns this off.
+reuse_run() {  # $1 = job; copies its files from the newest earlier try with a clean copy
+  [ "${REUSE:-1}" = 1 ] || return 1
+  local base=${OUT%-try*} cur=1 src n
+  [[ $OUT =~ -try([0-9]+)$ ]] && cur=${BASH_REMATCH[1]}
+  for (( n = cur - 1; n >= 1; n-- )); do
+    src=$base; (( n > 1 )) && src=$base-try$n
+    [ -f "$src/$1.jsonl" ] && [ -f "$src/$1.vllm.jsonl" ] && [ -f "$src/$1.router.json" ] || continue
+    python3 -I - "$src" "$1" <<'PY' || continue
+import json, pathlib, sys
+d, job = pathlib.Path(sys.argv[1]), sys.argv[2]
+lines = lambda f: [json.loads(x) for x in (d / f).read_text().splitlines() if x.strip()]
+reqs = [r for r in lines(f"{job}.jsonl") if r.get("type") == "req"]
+ok = bool(reqs) and all(r.get("status") == 200 for r in reqs)
+rt = json.loads((d / f"{job}.router.json").read_text())
+ok = ok and rt.get("before") is not None and rt.get("before") == rt.get("after")
+before = {v["pod"]: v.get("requests", 0) for v in lines(f"{job}.vllm-before.jsonl")}
+after = {v["pod"]: v.get("requests", 0) for v in lines(f"{job}.vllm.jsonl")}
+ok = ok and set(before) == set(after) == {"vllm-0", "vllm-1"} and all(after[p] >= before[p] for p in after)
+sys.exit(0 if ok else 1)
+PY
+    cp "$src/$1".* "$OUT"/
+    echo "$1 $src" >> "$OUT/reused.txt"
+    log "reused $1 from $src (clean there; not repeated)"
+    return 0
+  done
+  return 1
+}
+
 read -r ready0 RESTARTS0 <<<"$(replica_state)"
 [ "$ready0" = 2 ] || { log "STOP: $ready0 of 2 replicas ready at start"; exit 1; }
 kubectl -n $NS create configmap loadgen --from-file="$SIM/loadgen.py" --dry-run=client -o yaml | kubectl apply -f - >/dev/null
@@ -182,7 +215,12 @@ for rep in $(seq 1 "$REPEATS"); do
   (( rep % 2 )) || arms=$(echo $ARMS | tr ' ' '\n' | tac | tr '\n' ' ')   # reverse the order on even repeats
   for arm in $arms; do
     job="gpu-$(echo $arm | tr 'A-Z' 'a-z')-o$off-$rep"
+    reuse_run "$job" && continue
     replicas_unchanged || exit 1
+    # Before every run, in every arm: drop the node's file cache (DROP_CACHES=1, the default). On this laptop (15.4 GB,
+    # WSL VM 12 GB) Windows otherwise compresses and pages out the VM's memory; the VM then stalls and the replicas'
+    # CUDA calls fail ("CUDA error: unknown error", three times on 2026-12-11). Only file cache is dropped.
+    [ "${DROP_CACHES:-1}" = 1 ] && { docker exec minikube sh -c 'sync; echo 1 > /proc/sys/vm/drop_caches' 2>/dev/null       || log "WARNING: file cache not dropped before $job"; }
     case $arm in R1) set_router R1 ;; R2s-ctx) set_router R2c ;; *) set_router R2s ;; esac || { log "router switch failed before $job"; continue; }
     set_policy "$arm" || { log "policy patch failed before $job"; continue; }
     fresh_start || { log "fresh start failed before $job"; continue; }
