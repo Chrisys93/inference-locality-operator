@@ -1,0 +1,102 @@
+# One vLLM replica for validating research/residency-replay's cache model against the engine (engine_check.py).
+# Same image, model and GPU access as vllm.yaml (shares its hf-cache volume and namespace; apply vllm.yaml first,
+# scaled to 0, so the two never share the GPU). Differences, all for the validation:
+#   - a fixed KV cache size (--num-gpu-blocks-override), so the simulator gets exactly the engine's capacity;
+#   - KV cache events published over ZMQ on :5557 (BlockStored / BlockRemoved / AllBlocksCleared), read inside the pod
+#     by engine_check.py's subscriber, so every block the engine stores and evicts is recorded;
+#   - --block-size 16 explicitly (the default), --max-num-seqs 8 so the engine never queues the driver's 8 streams.
+# KV per block: Phi-3.5-mini has no GQA, 16 tokens x 0.375 MiB = 6 MiB; 800 blocks = 4.7 GiB. One replica at 0.75 of
+# the card leaves that after weights (2.1 GiB) and activations (0.85 with 1,000 blocks ran out of GPU memory in the
+# warm-up: Windows keeps part of the card), and takes less GPU memory than vllm.yaml's two.
+apiVersion: v1
+kind: Service
+metadata:
+  name: vllm-kv
+  namespace: ilo-gpu
+spec:
+  clusterIP: None
+  selector: { app: vllm-kv }
+  ports:
+    - { name: http, port: 8000, targetPort: 8000 }
+    - { name: kv-events, port: 5557, targetPort: 5557 }
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: vllm-kv
+  namespace: ilo-gpu
+spec:
+  replicas: 1
+  serviceName: vllm-kv
+  selector:
+    matchLabels: { app: vllm-kv }
+  template:
+    metadata:
+      labels: { app: vllm-kv }
+    spec:
+      terminationGracePeriodSeconds: 30
+      containers:
+        - name: vllm
+          image: vllm/vllm-openai:v0.32.0
+          imagePullPolicy: IfNotPresent
+          args:
+            - --model
+            - thesven/Phi-3.5-mini-instruct-awq
+            - --served-model-name
+            - phi3.5:3.8b-mini-instruct-q4_K_M
+            - --host
+            - 0.0.0.0
+            - --port
+            - "8000"
+            - --max-model-len
+            - "4096"
+            - --gpu-memory-utilization
+            - "0.75"
+            - --num-gpu-blocks-override
+            - "800"
+            - --block-size
+            - "16"
+            - --max-num-seqs
+            - "8"
+            - --enable-prefix-caching
+            - --enable-prompt-tokens-details
+            - --kv-events-config
+            - '{"enable_kv_cache_events": true, "publisher": "zmq", "endpoint": "tcp://*:5557", "topic": "kv"}'
+          env:
+            - { name: HF_HOME, value: /root/.cache/huggingface }
+            - { name: HF_HUB_OFFLINE, value: "1" }
+            - { name: NVIDIA_VISIBLE_DEVICES, value: all }
+            - { name: NVIDIA_DRIVER_CAPABILITIES, value: "compute,utility" }
+            - { name: VLLM_SERVER_DEV_MODE, value: "1" }   # POST /reset_prefix_cache: an empty cache before each run
+          ports:
+            - { name: http, containerPort: 8000 }
+            - { name: kv-events, containerPort: 5557 }
+          resources:
+            requests: { cpu: "1", memory: 2Gi }
+            limits: { memory: 8Gi }
+          volumeMounts:
+            - { name: hf-cache, mountPath: /root/.cache/huggingface }
+            - { name: dshm, mountPath: /dev/shm }
+            - { name: wsl-libdxcore, mountPath: /usr/lib/x86_64-linux-gnu/libdxcore.so, readOnly: true }
+          startupProbe:
+            httpGet: { path: /health, port: http }
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 180
+          readinessProbe:
+            httpGet: { path: /health, port: http }
+            periodSeconds: 15
+            timeoutSeconds: 10
+            failureThreshold: 12
+          livenessProbe:
+            httpGet: { path: /health, port: http }
+            periodSeconds: 30
+            timeoutSeconds: 10
+            failureThreshold: 10
+      volumes:
+        - name: hf-cache
+          persistentVolumeClaim: { claimName: hf-cache }
+        - name: dshm
+          emptyDir: { medium: Memory, sizeLimit: 1Gi }
+        - name: wsl-libdxcore
+          hostPath: { path: /usr/lib/x86_64-linux-gnu/libdxcore.so, type: File }

@@ -70,10 +70,29 @@ seed 0 (a second seed, tried on an earlier and lighter setup, changed no figure 
   policy turns into lower cost or TTFT needs the policy arms (current routing, the #3412 cache-loss term, the oracle)
   on top, and model changes these traces do not contain (below).
 
+## Validation against a real engine
+
+`engine_check.py` replays slices of the same traces through one vLLM 0.32.0 replica (Phi-3.5-mini AWQ on an RTX 5070
+Ti Laptop GPU, `hack/gpu/vllm-kv.yaml`) with KV cache events on, and drives `replay.py`'s `Replica` with the engine's
+own send and finish times, so it is the cache policy that is compared, not the timing model.
+
+- **Slice**: N sessions of the largest pool (Opus 4.8), each starting at a seeded offset within 5 minutes, the time
+  between a session's requests compressed 60-fold, 10 minutes of requests; at most 8 in flight (the client waits when
+  more are due and records the actual send time).
+- **Prompts as real tokens**: every 64th trace block (the last of each group of 64, which identifies the whole prefix
+  before it) becomes one 16-token engine block whose tokens are a fixed function of (session, block id); prompts are
+  cut at 128 engine blocks. Sharing between prompts is the traces', at 1/64 of the length. One output token.
+- **Capacity**: `--num-gpu-blocks-override` fixes the engine's cache at 800 or 400 blocks; the simulator gets the same.
+- **Truth, two ways**: the engine's cached prefix per request (`usage.prompt_tokens_details.cached_tokens`), and every
+  block it stores and evicts (`BlockStored` / `BlockRemoved` events, read in the pod by `kv_subscriber.py`), from
+  which the resident set at the end of the run is rebuilt.
+
+Results are not published yet.
+
 ## What it leaves out
 
-- **The cache model is not yet validated against an engine.** Next step: replay a scaled-down slice through real vLLM
-  replicas on one GPU with KV events on, and compare the simulated resident prefix with the engine's per request.
+- **The cache model has been checked against one engine at small scale only** (previous section: one vLLM replica
+  with a 400- or 800-block cache, prompts scaled down 64-fold).
 - **No compute contention.** Requests hold blocks for Anthropic's recorded `api_time`; a loaded self-hosted replica
   would serve them more slowly, pinning more cache for longer. Overflow (blocks admitted while everything else was
   pinned) is recorded per run.
@@ -95,4 +114,7 @@ python replay.py fetch && python replay.py prepare        # 1.1 GB download, abo
 python -m unittest test_replay -v
 python replay.py run --capacity 1000000 --copies 4         # one configuration: about 7 min and 1.5 GB on one core
 python replay.py grid                                      # every configuration in the table, about an hour
+python -m pytest test_engine_check.py                      # the engine comparison's logic
+hack/gpu/run-kvcheck.sh research/residency-replay/engine-runs/kv-001     # from the repository root, minikube with GPU;
+CAPACITY=400 SESSIONS="20 40" MANIFEST=<copy of vllm-kv.yaml with 400 blocks> hack/gpu/run-kvcheck.sh .../kv-002
 ```
