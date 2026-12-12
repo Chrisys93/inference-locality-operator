@@ -15,6 +15,14 @@
 # replica's vLLM counters (vLLM returns no pod header, so the split per replica comes from their difference).
 #   hack/gpu/run-gpu.sh results/gpu-rebalance-001
 set -uo pipefail
+# Helm reads ~/.docker/config.json for registry credentials. When its credsStore helper cannot run (WSL with Windows
+# interop off: docker-credential-desktop.exe, "exec format error"), every pull of the public llm-d chart fails and so
+# does every router switch (2026-12-11). Then use an empty Docker config for this run; nothing here needs credentials.
+_creds="$(python3 -c "import json,os;print(json.load(open(os.path.expanduser('~/.docker/config.json'))).get('credsStore',''))" 2>/dev/null)"
+if [[ -n "$_creds" && -z "${DOCKER_CONFIG:-}" ]] && ! docker-credential-"$_creds" list > /dev/null 2>&1; then
+  export DOCKER_CONFIG="$(mktemp -d)"; echo '{}' > "$DOCKER_CONFIG/config.json"
+  echo "Docker credential helper docker-credential-$_creds cannot run: using an empty Docker config ($DOCKER_CONFIG)" >&2
+fi
 
 OUT=${1:?results directory}
 HERE=$(cd "$(dirname "$0")" && pwd)
