@@ -11,7 +11,21 @@ delete on expiry). See [ARCHITECTURE.md](ARCHITECTURE.md) for the design and the
 the environment and order of work. The workload and evaluation come from
 [code-doc-assistant](https://github.com/Chrisys93/code-doc-assistant).
 
-**Status (2026-11-27):** `PrefixAffinityPolicy` controller and `bucket-affinity-scorer` (EPP plugin, `epp/`) implemented; rebalancing compared on simulators and on a GPU with two vLLM replicas (results below). Built, not yet measured: warming a moved bucket's new owner before its requests follow (scorer option `warm`), and moves ranked by load against reuse (`rebalance.priority: LoadAndReuse`). Next: the experiments in [EXPERIMENTS.md](EXPERIMENTS.md), with answer quality reported for each.
+**Status (2026-12-13):** stable on a single-node GPU cluster. Implemented and in use in the experiments:
+- the `PrefixAffinityPolicy` controller and the `bucket-affinity-scorer` EPP plugin (`epp/`), with soft and strict
+  routing;
+- two bucket keys: the prompt's leading bytes, or a **context identity** carried in a request header (scorer
+  parameter `keyHeader`), so that requests about the same context share a bucket whatever their shared template;
+- **warming**: a moved bucket stays with its old owner until its last prompts have been replayed to the new one
+  (scorer parameter `warm`);
+- moves ranked by load against reuse (`rebalance.priority: LoadAndReuse`);
+- GPU tooling for unattended runs (`hack/gpu/`): runs that a replica crash interrupted are repeated and clean ones
+  kept, each engine's attention backend and KV-cache settings are recorded per run, and the GPU is freed afterwards;
+- a residency replay (`research/residency-replay/`) that simulates prefix-cache residency on public agent traces, with
+  a check against a real vLLM engine's KV-cache events.
+
+Next: the overload trigger and the cost of a move (see "How it works"), then the experiments in
+[EXPERIMENTS.md](EXPERIMENTS.md). Results after `gpu-rebalance-002` are kept unpublished for now.
 
 ## Results so far
 
@@ -141,9 +155,9 @@ flowchart LR
 |---|---|---|
 | `PrefixAffinityPolicy` (CRD) | `api/v1alpha1` | Which pods form the pool, how many buckets, the prefix length, the overload trigger, rebalancing limits, where the scorer's counters are |
 | Controller | `internal/controller` | Each interval: reads the replicas' metrics, keeps the bucket map in step with the pods, moves buckets off overloaded replicas, writes the map and the status |
-| Bucket map | `internal/buckets` | Bucket key of a prompt (FNV-1a over its first `prefix.bytes` bytes, modulo `buckets`), rendezvous-hashed owners, rebalancing |
+| Bucket map | `internal/buckets` | Bucket key of a request (FNV-1a over the prompt's first `prefix.bytes` bytes, or over a context-identity header's value, modulo `buckets`), rendezvous-hashed owners, rebalancing |
 | Metrics reader | `internal/metrics` | vLLM-format Prometheus metrics per replica, the scorer's per-bucket counters, differences between readings |
-| `bucket-affinity-scorer` | `epp/` (own Go module) | Router plugin: scores the owner of a request's bucket 1, other replicas 0; counts requests, owner-served requests, prompt and cached tokens per bucket. Built into the stock llm-d EPP v1.0.0, no fork |
+| `bucket-affinity-scorer` | `epp/` (own Go module) | Router plugin: scores the owner of a request's bucket 1, other replicas 0; counts requests, owner-served requests, prompt and cached tokens per bucket; optionally keys buckets by a header and warms a moved bucket's new owner. Built into the stock llm-d EPP v1.0.0, no fork |
 | `CachePolicy` (CRD) | planned | Placement and shelf life for state kept outside the GPU |
 
 ### How it works
@@ -152,13 +166,21 @@ flowchart LR
   long prefix (a system prompt, a document) land in the same bucket and the same replica, whose KV cache already
   holds that prefix. The map has a fixed number of buckets (`buckets`, default 64), so it stays small whatever the
   traffic.
+- **Byte prefix or context identity.** A leading-bytes key cannot tell requests apart when they all start with the
+  same long template: every request then shares one bucket and one replica, while the parts that are actually reused
+  (the document, the conversation) differ (false locality, [EXPERIMENTS.md](EXPERIMENTS.md) E4). With `keyHeader`
+  set, the client or gateway names the context in a header (for example `x-context-id`: the retrieved document or
+  the session) and that value is the key.
 - **Stable owners.** Owners are chosen by rendezvous hashing: each bucket goes to the pod with the highest hash of
   (bucket, pod name). A pod that joins takes only the buckets it wins (about 1/n); a pod that leaves hands its
   buckets to their next winners; nothing else moves, so caches elsewhere stay warm. Pod names are the owners, so
   model servers run best as a StatefulSet.
 - **Overload trigger.** Each interval, per replica, from the difference between two metric readings: mean queueing
   delay against mean service time (`QueueDelay`, default: overloaded above 200%), or KV-cache use (`KVCacheUsage`,
-  default 90%). A replica with fewer than `minRequests` completed requests in the interval is not judged.
+  default 90%). vLLM counts cached blocks that no running request uses as free, so `KVCacheUsage` measures memory
+  held by running requests, not cache pressure; a full prefix cache is its normal state. It is kept for comparison
+  while the trigger is redesigned around queueing, with cache thrash and the cost of rewarming deciding what moves.
+  A replica with fewer than `minRequests` completed requests in the interval is not judged.
 - **Which buckets move.** With the scorer's counters (`scorerMetrics`), busiest bucket first, to the replica with the
   least expected load, and only if that replica stays no busier than the source afterwards; expected loads are
   updated after each move. A bucket bigger than half the gap stays put: moving it would only move the overload.
@@ -167,8 +189,11 @@ flowchart LR
   `minSharePercent` of its fair share.
 - **Informed or not at all.** With `scorerMetrics` set but no counts for the interval (the first reading, or the
   EPP unreadable), nothing moves; the reason shows in `status.scorerMetricsError` and the log.
-- **What a move costs.** The new owner starts with a cold cache for that bucket; its first requests recompute the
-  prefix. Warming the new owner before the move is published is the next step.
+- **What a move costs.** Without warming, the new owner starts with a cold cache for that bucket and its first
+  requests recompute the prefix. With `warm`, the scorer keeps each bucket's last few prompts (`warmPrompts`,
+  default 4) and, when the map moves a bucket, replays them to the new owner (one output token each) while the
+  bucket's requests still go to the old owner; only then does the bucket follow the map. Measuring what a move costs
+  with and without warming is experiment E2.
 - **Soft or strict routing.** At weight 3 the scorer is one opinion among several, and under load the router
   spills requests off a busy owner by itself (soft). At weight 10, with the router's saturation filter relaxed,
   requests follow the map and overload is left to the controller (strict). See "Deploying with the router".
@@ -183,14 +208,14 @@ The design carries two edge-storage systems over to inference serving (reference
 | Data grouped in hash buckets, each owned by one node, found through a forwarding table | ReStorEdge | Prefix-hash buckets, owned by replicas, map in a ConfigMap read by the EPP | Done |
 | Queueing-delay trigger (queueing above twice the service time) | ReStorEdge; thesis Alg. 2 | `trigger.type: QueueDelay`, `queueDelayPercent: 200` | Done |
 | Workload orchestration: busiest bucket to the least-loaded node, expected loads updated per move | Thesis Alg. 4 (5.2.5) | `scorerMetrics` set | Done |
-| Moving a bucket together with its data | ReStorEdge | Warming the new owner's KV cache (replaying the bucket's prefixes; later, KV transfer) | Planned |
+| Moving a bucket together with its data | ReStorEdge | Warming the new owner's KV cache by replaying the bucket's last prompts (`warm`); later, KV transfer | Built; cost of a move not yet measured (E2) |
 | Splitting a bucket more popular than a node's fair share | Thesis 5.5 | Replicating a bucket over several owners | Planned |
 | Hybrid placement: function proximity first, then popularity; the nodes interested in the data | SEND; thesis 4.4.4 | Weighing buckets by load, cached share and trend, per replica | Planned |
 | Shelf life with archive or delete on expiry | SEND | `CachePolicy`: offloaded KV, checkpoints, indices | Planned |
 
 On the simulators, moving the busiest buckets that fit settled an overloaded replica in one interval with 3-4 moves,
 where index-order moves took 32-36 and kept drifting (ARCHITECTURE.md, run rebalance-004). Simulator latencies are
-configured values; GPU measurements are next.
+configured values; the GPU measurements are under "Results so far".
 
 ### Configuration
 
@@ -221,8 +246,9 @@ eight busiest buckets (owner, requests, cached and owner-served percentages) and
 condition. The map itself is `map.json` in the ConfigMap: version, hash, bucket count, prefix bytes, owner per
 bucket, move times.
 
-`bucket-affinity-scorer` parameters: `configMap` (required, `<policy>-bucket-map`) and `namespace` (default: the
-EPP's own). The EPP needs a Role allowing `get`, `list` and `watch` on that one ConfigMap
+`bucket-affinity-scorer` parameters: `configMap` (required, `<policy>-bucket-map`), `namespace` (default: the
+EPP's own), `keyHeader` (unset: buckets keyed by the prompt's leading bytes; set: by that request header's whole
+value), `warm` (default off) and `warmPrompts` (default 4). The EPP needs a Role allowing `get`, `list` and `watch` on that one ConfigMap
 (`hack/sim-baseline/epp-bucket-map-rbac.yaml`).
 
 Controller: the standard kubebuilder flags (`--leader-elect`, `--metrics-bind-address`, `--health-probe-bind-address`,
