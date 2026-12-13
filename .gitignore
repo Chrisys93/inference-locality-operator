@@ -31,3 +31,7 @@ go.work
 
 # Run outputs (summaries are copied into docs when reported)
 results/
+
+# Local run outputs and notes
+private/
+research/residency-replay/engine-runs/
