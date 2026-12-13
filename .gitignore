@@ -31,3 +31,7 @@ go.work
 
 # Run outputs (summaries are copied into docs when reported)
 results/
+
+# Research results are kept private until published (paper material): run outputs and the full write-ups
+private/
+research/residency-replay/engine-runs/
