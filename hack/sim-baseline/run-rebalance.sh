@@ -55,10 +55,29 @@ print(" ".join(sorted(ready)))')
   return 1
 }
 
-watch_status() {  # policy status every 10 s, one JSON line each
+operator_state() {  # the operator pod and its restarts: the same before and after a run whose moves.log is complete
+  kubectl -n inference-locality-operator-system get pods -l control-plane=controller-manager -o json | python3 -c '
+import json, sys
+print(json.dumps([{"pod": p["metadata"]["name"],
+    "restarts": sum(c["restartCount"] for c in p["status"].get("containerStatuses", []))}
+    for p in json.load(sys.stdin)["items"] if "deletionTimestamp" not in p["metadata"]]))'
+}
+
+operator_moves() {  # moves logged since $1; after a restart the previous container's lines too (the count is in the status)
+  local d=deploy/inference-locality-operator-controller-manager
+  { [ "$2" = restarted ] && kubectl -n inference-locality-operator-system logs $d --previous --since-time="$1" 2>/dev/null
+    kubectl -n inference-locality-operator-system logs $d --since-time="$1" 2>/dev/null
+  } | grep -E 'bucket moved|no bucket can move'
+}
+
+status_once() {  # the policy status, one JSON line with the time it was read
+  kubectl -n $NS get prefixaffinitypolicy $POLICY -o json 2>/dev/null |
+    python3 -c 'import json,sys,time; s=json.load(sys.stdin)["status"]; s["t"]=time.time(); print(json.dumps(s))'
+}
+
+watch_status() {
   while true; do
-    kubectl -n $NS get prefixaffinitypolicy $POLICY -o json 2>/dev/null |
-      python3 -c 'import json,sys,time; s=json.load(sys.stdin)["status"]; s["t"]=time.time(); print(json.dumps(s))'
+    status_once
     sleep 10
   done
 }
@@ -72,6 +91,7 @@ for rep in $(seq 1 "$REPEATS"); do
     set_arm "$arm"
     fresh_start || { log "fresh start failed before $job"; continue; }
     since=$(date -u +%FT%TZ)
+    op0=$(operator_state)
     watch_status > "$OUT/$job.status.jsonl" &
     watcher=$!
     kubectl -n $NS delete job "$job" --ignore-not-found >/dev/null
@@ -86,8 +106,13 @@ for rep in $(seq 1 "$REPEATS"); do
       log "FAILED $job"
     fi
     kill $watcher 2>/dev/null
-    kubectl -n inference-locality-operator-system logs deploy/inference-locality-operator-controller-manager \
-      --since-time="$since" 2>/dev/null | grep -E 'bucket moved|no bucket can move' > "$OUT/$job.moves.log"
+    status_once >> "$OUT/$job.status.jsonl"   # moves up to the end of the load, between two samples
+    op1=$(operator_state)
+    echo "{\"before\": ${op0:-null}, \"after\": ${op1:-null}}" > "$OUT/$job.operator.json"
+    if [ "$op0" = "$op1" ]; then operator_moves "$since" > "$OUT/$job.moves.log"
+    else operator_moves "$since" restarted > "$OUT/$job.moves.log"
+      log "OPERATOR CHANGED during $job (restart): moves.log may miss lines; the analysis counts moves from the status"
+    fi
   done
 done
 done

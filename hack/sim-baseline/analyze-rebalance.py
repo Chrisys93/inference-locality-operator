@@ -11,6 +11,17 @@ import statistics
 import sys
 
 
+def status_moves(status):
+    """Buckets moved during a run, from the policy status sampled every 10 s: the sum of totalMoves' increases.
+
+    The count lives in the bucket map's ConfigMap, so it survives an operator restart (whose log lines do not);
+    a map rebuilt from scratch starts again at 0, hence increases rather than last minus first. totalMoves is
+    omitted from the status while it is 0. None without status samples."""
+    if not status:
+        return None
+    seen = [s.get("totalMoves", 0) or 0 for s in status]
+    return sum(max(b - a, 0) for a, b in zip([0] + seen, seen))
+
 def pct(xs, q):
     xs = sorted(xs)
     return xs[min(len(xs) - 1, int(q * len(xs)))] if xs else float("nan")
@@ -50,6 +61,12 @@ def main(d):
         stuck = sum("no bucket can move" in x for x in lines)
         status = [json.loads(x) for x in (d / f"{job}.status.jsonl").read_text().splitlines()] \
             if (d / f"{job}.status.jsonl").exists() else []
+        counted = status_moves(status)
+        if counted is not None and counted != moved:
+            print(f"{job}: {counted} moves in the policy status, {moved} in moves.log ("
+                  + ("log lines lost, e.g. an operator restart" if counted > moved else "moves logged after the load ended")
+                  + "); counting the status", file=sys.stderr)
+            moved = counted
         ratios = []
         for s in status:
             for r in s.get("replicas", []):

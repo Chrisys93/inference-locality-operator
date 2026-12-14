@@ -23,6 +23,19 @@ def load_lines(path):
     return [json.loads(x) for x in path.read_text().splitlines() if x.strip()] if path.exists() else []
 
 
+
+def status_moves(status):
+    """Buckets moved during a run, from the policy status sampled every 10 s: the sum of totalMoves' increases.
+
+    The count lives in the bucket map's ConfigMap, so it survives an operator restart (whose log lines do not);
+    a map rebuilt from scratch starts again at 0, hence increases rather than last minus first. totalMoves is
+    omitted from the status while it is 0. None without status samples."""
+    if not status:
+        return None
+    seen = [s.get("totalMoves", 0) or 0 for s in status]
+    return sum(max(b - a, 0) for a, b in zip([0] + seen, seen))
+
+
 def intervals(status):
     """Distinct controller intervals (by lastRebalanceTime / replica figures), each as {pod: requests}."""
     seen, out = set(), []
@@ -71,7 +84,16 @@ def main(d):
         total = sum(v["requests"] for v in vl) or 1
         moves_log = (d / f"{job}.moves.log")
         lines = moves_log.read_text().splitlines() if moves_log.exists() else []
-        ivs = intervals(load_lines(d / f"{job}.status.jsonl"))
+        status = load_lines(d / f"{job}.status.jsonl")
+        ivs = intervals(status)
+        logged = sum("bucket moved" in x for x in lines)
+        moves = status_moves(status)
+        if moves is None:
+            moves = logged
+        elif moves != logged:
+            print(f"{job}: {moves} moves in the policy status, {logged} in moves.log ("
+                  + ("log lines lost, e.g. an operator restart" if moves > logged else "moves logged after the load ended")
+                  + "); counting the status", file=sys.stderr)
         shares, ratios, hot = [], [], 0
         for iv in ivs:
             reps = iv["replicas"].values()
@@ -94,7 +116,7 @@ def main(d):
             "lat_p50": round(pct(lat, 0.5), 2),
             "lat_p95": round(pct(lat, 0.95), 2),
             "req_per_s": round(len(ok) / span, 2) if span else None,
-            "moves": sum("bucket moved" in x for x in lines),
+            "moves": moves,
             "hot_intervals": hot,
             "max_queue_ratio": round(max(ratios), 2) if ratios else None,
             "preemptions": int(sum(v.get("preemptions", 0) for v in vl)),

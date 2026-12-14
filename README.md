@@ -36,21 +36,23 @@ busiest bucket that fits. Two runs per arm and offset; means shown (run `gpu-reb
 | | offset | busiest replica | cached prompt tokens | p50 | requests/s | moves per run |
 |---|---|---|---|---|---|---|
 | R1 stock router | 1 / 8 | 50% / 51% | 49% / 50% | 4.0 / 3.9 s | 3.12 / 3.99 | - |
-| Bucket ownership, index order | 1 / 8 | 68% / 61% | 61% / 60% | 3.6 / 3.5 s | 3.66 / 4.44 | 0-16 / 24-32 |
-| Bucket ownership, busiest that fits | 1 / 8 | 52% / 53% | 63% / 62% | 3.4 / 3.5 s | 4.02 / 4.63 | 2-3 / 5-12 |
+| Bucket ownership, index order | 1 / 8 | 68% / 61% | 61% / 60% | 3.6 / 3.5 s | 3.66 / 4.44 | 16-24 / 24-32 |
+| Bucket ownership, busiest that fits | 1 / 8 | 52% / 53% | 63% / 62% | 3.4 / 3.5 s | 4.02 / 4.63 | 1-3 / 5-12 |
 
 What this shows:
 
 - **Routing by bucket ownership** served 12-14 points more prompt tokens from cache than the stock router, which
   balances load but splits documents across replicas.
 - **Moving the busiest bucket that fits** balanced load as well as the stock router (52-53% on the busiest
-  replica) with a fifth to a tenth of the moves index order needed, and gave the most requests per second:
+  replica) with a tenth (offset 1) to a third (offset 8) of the moves index order needed, and gave the most requests per second:
   +29% over R1 at offset 1 and +16% at offset 8.
 - **Tail latency did not improve**: p95 was 6.4-6.8 s against R1's 5.8-7.4 s in runs without router restarts.
 
 Caveats: two runs per cell on a single-node cluster. The router pod restarted during some runs, failing 0-43 of
-1,500 requests in 6 of the 12 runs across all arms, which also inflates those runs' p95. One index-order run
-recorded no moves although its replica was overloaded; this is still to be looked into.
+1,500 requests in 6 of the 12 runs across all arms, which also inflates those runs' p95. Moves per run are counted
+from the policy status (the bucket map's own counter, sampled every 10 s and once more at the end of the load), not
+from the operator's log: one index-order run's log came back empty, most likely after an operator restart, although
+its status shows 24 moves (corrected 2026-12-14; it had been reported as a run with no moves).
 
 On simulators beforehand (run `rebalance-004`, 2026-11-24; 12,000 requests), moving the busiest buckets that fit
 settled an overloaded replica in one interval with 3-4 moves, against 32-36 moves in index order. The simulators'
