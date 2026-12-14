@@ -220,6 +220,7 @@ def run(replicas: int, capacity: int, window_h: float = 24.0, copies: int = 1, s
     done: list = []                                       # (time, seq, replica, keys)
     last: dict = {}                                       # (session, stream) -> (model, end time, blocks)
     hist: dict = {}                                       # (session, stream, model) -> [end of last use, blocks sent]
+    warm: dict = {}                                       # (session, stream, model) -> (end time, blocks) of its last call
     acc = collections.defaultdict(float)
     seq = 0
     for e in order:
@@ -254,10 +255,20 @@ def run(replicas: int, capacity: int, window_h: float = 24.0, copies: int = 1, s
                     break
                 hlead += 1
         hgap = now - h[0] if h is not None else float("inf")
+        # semantic-router #8821: the Router keeps every model that served the stream within the TTL, not only the last,
+        # and credits a model with what it shares with that model's own last call on the stream
+        w = warm.get(hk)
+        wgap = now - w[0] if w is not None else float("inf")
+        wshared = min(n_in, shared_prefix(b, w[1]) * BLOCK) if w is not None else 0.0
         est = {}
         for ttl in TTLS:
             est[f"last{ttl:.0f}"] = shared if (prev and prev[0] == m and gap <= ttl) else 0.0
             est[f"hist{ttl:.0f}"] = min(n_in, hlead * BLOCK) if hgap <= ttl else 0.0
+            est[f"warm{ttl:.0f}"] = wshared if wgap <= ttl else 0.0
+            # the Router itself credits the request's history to a model it considers warm: own history, gated on the
+            # last model being m (main) or on m having served the stream within the TTL (#8821)
+            est[f"rlast{ttl:.0f}"] = min(n_in, hlead * BLOCK) if (prev and prev[0] == m and hgap <= ttl) else 0.0
+            est[f"rwarm{ttl:.0f}"] = min(n_in, hlead * BLOCK) if hgap <= ttl else 0.0
         est["histinf"] = min(n_in, hlead * BLOCK)
 
         acc["requests"] += 1
@@ -296,6 +307,7 @@ def run(replicas: int, capacity: int, window_h: float = 24.0, copies: int = 1, s
         seq += 1
         heapq.heappush(done, (now + rows[i, 7], seq, rep, keys))
         last[(s, st)] = (m, now + rows[i, 7], b)
+        warm[hk] = (now + rows[i, 7], b)
         if h is None:
             hist[hk] = h = [0.0, set()]
         h[0] = now + rows[i, 7]
@@ -320,12 +332,19 @@ def pct(a: float, b: float) -> str:
     return f"{100 * a / b:.1f}%" if b else "-"
 
 
-def table(results: list[dict]) -> str:
+NAMES = [("hist300", "own history, TTL 5 min"), ("hist3600", "own history, TTL 1 h"),
+         ("histinf", "own history, no TTL"), ("last300", "last model only, TTL 5 min")]
+# semantic-router #8821, before and after, as the Router credits a model: the request's history the model has seen, if
+# the model is the stream's last one (main) or served the stream within the TTL (the fix). The Router's TTL is 1 h; 5 min
+# is a provider's default cache lifetime. (last*/warm* instead credit only the prefix shared with one earlier call.)
+NAMES_8821 = [("rlast3600", "before: last model only, TTL 1 h"), ("rwarm3600", "after: every model within TTL 1 h"),
+              ("rlast300", "before: last model only, TTL 5 min"), ("rwarm300", "after: every model within TTL 5 min")]
+
+
+def table(results: list[dict], names=NAMES) -> str:
     """Per configuration: cached share (truth), and for each Router-side estimate the tokens it overstates (expects
     cache that was evicted) and understates (cache it does not know about), as shares of all input tokens, and the
     share of requests it puts on the wrong side of half the prompt cached."""
-    names = [("hist300", "own history, TTL 5 min"), ("hist3600", "own history, TTL 1 h"),
-             ("histinf", "own history, no TTL"), ("last300", "last model only, TTL 5 min")]
     head = "| KV per replica | open sessions | evicted blocks | cached (truth) | " + " | ".join(
         f"{lbl}: over / under / wrong" for _, lbl in names) + " |"
     head = head.replace("| KV per replica | open sessions |",
@@ -379,6 +398,7 @@ def main(argv=None) -> int:
             (out / f"{name}.json").write_text(json.dumps(res, indent=1))
             print(table([res]).splitlines()[-1], flush=True)
         (out / "grid.md").write_text(table(results) + "\n")
+        (out / "before-after-8821.md").write_text(table(results, NAMES_8821) + "\n")
     return 0
 
 
