@@ -32,6 +32,10 @@ spec:
             - { name: PREAMBLE_WORDS, value: "${PREAMBLE_WORDS}" }
             - { name: DOC_WORDS, value: "${DOC_WORDS}" }
             - { name: CONTEXT_HEADER, value: "${CONTEXT_HEADER}" }
+            - { name: DOCS, value: "${DOCS}" }
+            - { name: ZIPF_S, value: "${ZIPF_S}" }
+            - { name: ZIPF_Q, value: "${ZIPF_Q}" }
+            - { name: ARRIVAL_CV, value: "${ARRIVAL_CV}" }
           volumeMounts:
             - { name: app, mountPath: /app }
           resources:

@@ -18,12 +18,22 @@ CONTEXT_HEADER=1 sends each request's document as an x-context-id header ("servi
 
 Arrivals: closed loop by default (CONCURRENCY workers, each sending its next request when the last one returns); with
 RATE > 0, open loop: requests are sent at Poisson arrival times of RATE per second, whatever the service's speed (up to
-MAX_INFLIGHT outstanding), as independent users arrive.
+MAX_INFLIGHT outstanding), as independent users arrive. ARRIVAL_CV (default 1, Poisson) makes open-loop arrivals bursty:
+inter-arrival gaps are Gamma-distributed with that coefficient of variation and the same mean (production traces show
+CVs around 2).
+
+Catalogue and skew: DOCS documents (default 32) and Zipf exponent ZIPF_S (default 1.2). The start line records the
+popularity the run actually uses (top document's share, top 1% and top 10% of documents' shares, Gini coefficient), so
+runs can be placed against published workloads. For s > 1 the top document keeps ~20% of requests whatever DOCS is.
+ZIPF_Q (default 0, plain Zipf) offsets the ranks, weight 1/(rank + q)^s, which flattens the head as production key
+popularity does: at s 1.2, q 1000 over 128,824 documents the top document has ~0.03% and the top 4% ~49% (CacheRoute's
+production-derived workload: top key < 0.3%, top 4% ~47%, Gini 0.756).
 
 Writes one JSON line per request to stdout, plus one "metrics" line per pod before and after the run (read from the
 pods' /metrics through the headless Service). Configuration through environment variables, see below.
 """
 
+import itertools
 import json
 import os
 import random
@@ -37,10 +47,11 @@ ARM = os.environ.get("ARM", "")
 WORKLOAD = os.environ.get("WORKLOAD", "zipf")
 REQUESTS = int(os.environ.get("REQUESTS", "1500"))
 CONCURRENCY = int(os.environ.get("CONCURRENCY", "6"))
-DOCS = int(os.environ.get("DOCS", "32"))
+DOCS = int(os.environ.get("DOCS") or "32")  # unset or empty (the job template's envsubst): 32
 DOC_WORDS = int(os.environ.get("DOC_WORDS") or "300")
 HOT_OFFSET = int(os.environ.get("HOT_OFFSET") or "0")  # zipf: document (rank + HOT_OFFSET) % DOCS is the rank-th most popular
-ZIPF_S = float(os.environ.get("ZIPF_S", "1.2"))
+ZIPF_S = float(os.environ.get("ZIPF_S") or "1.2")
+ZIPF_Q = float(os.environ.get("ZIPF_Q") or "0")  # Zipf-Mandelbrot offset: weight 1/(rank + q)^s flattens the head
 MAX_TOKENS = int(os.environ.get("MAX_TOKENS") or "16")  # unset or empty: 16
 MODEL = os.environ.get("MODEL") or "sim-model"  # served model name (vLLM: the tier's name)
 SEED = int(os.environ.get("SEED", "1"))
@@ -49,6 +60,7 @@ METRICS_PORT = int(os.environ.get("METRICS_PORT", "8000"))
 TIMEOUT = float(os.environ.get("TIMEOUT", "120"))
 RATE = float(os.environ.get("RATE") or "0")  # requests per second, open loop; 0 = closed loop
 MAX_INFLIGHT = int(os.environ.get("MAX_INFLIGHT") or "64")
+ARRIVAL_CV = float(os.environ.get("ARRIVAL_CV") or "1")  # open loop: 1 = Poisson; otherwise Gamma gaps with this CV
 PROMPTS = os.environ.get("PROMPTS") or "rag"           # rag | facts
 LAYOUT = os.environ.get("LAYOUT") or "context_first"   # facts: context_first | question_first
 WORDING = os.environ.get("WORDING") or "identical"     # facts: identical | paraphrase | mixed
@@ -140,14 +152,33 @@ def facts_prompt(rng, doc, i):
     return f"{PREAMBLE}\n\n{body}\n\n(request {i})", expected
 
 
-def zipf_weights(n, s):
-    return [1.0 / (r + 1) ** s for r in range(n)]
+def zipf_weights(n, s, q=0.0):
+    return [1.0 / (r + 1 + q) ** s for r in range(n)]
+
+
+def popularity_stats(weights):
+    """Shares of the top document, top 1% and top 10% of documents, and the Gini coefficient of the popularity."""
+    n, total = len(weights), sum(weights)
+    w = sorted(weights, reverse=True)
+    top = lambda k: round(sum(w[:max(1, k)]) / total, 4)  # noqa: E731
+    asc = w[::-1]
+    gini = sum((2 * (i + 1) - n - 1) * x for i, x in enumerate(asc)) / (n * total) if n > 1 else 0.0
+    return {"top1": top(1), "top1pct": top(n // 100), "top4pct": top(n * 4 // 100), "top10pct": top(n // 10),
+            "gini": round(gini, 4)}
+
+
+def gap(rng):
+    """Next open-loop inter-arrival gap: exponential (Poisson) at ARRIVAL_CV 1, else Gamma with the same mean."""
+    if ARRIVAL_CV == 1:
+        return rng.expovariate(RATE)
+    shape = 1.0 / ARRIVAL_CV ** 2
+    return rng.gammavariate(shape, 1.0 / (RATE * shape))
 
 
 def pick_doc(rng, i):
     if WORKLOAD == "uniform":
         return rng.randrange(DOCS)
-    rank = rng.choices(range(DOCS), weights=ZIPF_WEIGHTS)[0]
+    rank = rng.choices(DOC_RANKS, cum_weights=ZIPF_CUM)[0]  # same draws as weights=, without O(DOCS) per request
     if WORKLOAD == "shift":
         quarter = min(3, i * 4 // REQUESTS)
         return (rank + quarter * (DOCS // 4)) % DOCS
@@ -179,7 +210,9 @@ def scrape():
         emit({"type": "metrics", "ip": ip, "t": time.time(), "values": vals})
 
 
-ZIPF_WEIGHTS = zipf_weights(DOCS, ZIPF_S)
+ZIPF_WEIGHTS = zipf_weights(DOCS, ZIPF_S, ZIPF_Q)
+ZIPF_CUM = list(itertools.accumulate(ZIPF_WEIGHTS))
+DOC_RANKS = range(DOCS)
 PREAMBLE, DOC_TEXT = build_docs()
 counter = iter(range(REQUESTS))
 counter_lock = threading.Lock()
@@ -201,7 +234,7 @@ def open_loop():
     slots = threading.BoundedSemaphore(MAX_INFLIGHT)
     threads, start, due = [], time.time(), 0.0
     for i in range(REQUESTS):
-        due += rng.expovariate(RATE)
+        due += gap(rng)
         delay = start + due - time.time()
         if delay > 0:
             time.sleep(delay)
@@ -270,7 +303,9 @@ def main():
           "concurrency": CONCURRENCY, "rate": RATE,
           "prompts": PROMPTS, "layout": LAYOUT, "wording": WORDING, "preamble_words": PREAMBLE_WORDS,
           "context_header": CONTEXT_HEADER,
-          "docs": DOCS, "doc_words": DOC_WORDS, "zipf_s": ZIPF_S, "seed": SEED, "target": TARGET, "t": time.time()})
+          "docs": DOCS, "doc_words": DOC_WORDS, "zipf_s": ZIPF_S, "zipf_q": ZIPF_Q, "arrival_cv": ARRIVAL_CV,
+          "popularity": popularity_stats(ZIPF_WEIGHTS) if WORKLOAD != "uniform" else popularity_stats([1.0] * DOCS),
+          "seed": SEED, "target": TARGET, "t": time.time()})
     scrape()
     if RATE > 0:
         open_loop()

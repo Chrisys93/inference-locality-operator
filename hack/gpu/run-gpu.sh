@@ -35,6 +35,10 @@ CONCURRENCY=${CONCURRENCY:-16}
 MAX_TOKENS=${MAX_TOKENS:-32}
 WORKLOAD=${WORKLOAD:-zipf}
 RATE=${RATE:-}           # requests/s, open loop (Poisson); empty = closed loop at CONCURRENCY
+ARRIVAL_CV=${ARRIVAL_CV:-}  # open loop: empty or 1 = Poisson; e.g. 1.9 = bursty (Gamma gaps, same mean)
+DOCS=${DOCS:-}           # documents in the catalogue; empty = 32
+ZIPF_S=${ZIPF_S:-}       # Zipf exponent; empty = 1.2
+ZIPF_Q=${ZIPF_Q:-}       # Zipf-Mandelbrot offset (flattens the head); empty = 0
 PROMPTS=${PROMPTS:-rag}  # rag | facts (checkable answers)
 LAYOUT=${LAYOUT:-context_first}
 WORDING=${WORDING:-identical}
@@ -234,7 +238,7 @@ PY
 read -r ready0 RESTARTS0 <<<"$(replica_state)"
 [ "$ready0" = 2 ] || { log "STOP: $ready0 of 2 replicas ready at start"; exit 1; }
 kubectl -n $NS create configmap loadgen --from-file="$SIM/loadgen.py" --dry-run=client -o yaml | kubectl apply -f - >/dev/null
-log "start: arms=[$ARMS] repeats=$REPEATS offsets=[$OFFSETS] workload=$WORKLOAD rate=${RATE:-closed} prompts=$PROMPTS layout=$LAYOUT wording=$WORDING preamble_words=$PREAMBLE_WORDS doc_words=$DOC_WORDS context_header=$CONTEXT_HEADER requests=$REQUESTS concurrency=$CONCURRENCY max_tokens=$MAX_TOKENS"
+log "start: arms=[$ARMS] repeats=$REPEATS offsets=[$OFFSETS] workload=$WORKLOAD rate=${RATE:-closed} arrival_cv=${ARRIVAL_CV:-1} docs=${DOCS:-32} zipf_s=${ZIPF_S:-1.2} zipf_q=${ZIPF_Q:-0} prompts=$PROMPTS layout=$LAYOUT wording=$WORDING preamble_words=$PREAMBLE_WORDS doc_words=$DOC_WORDS context_header=$CONTEXT_HEADER requests=$REQUESTS concurrency=$CONCURRENCY max_tokens=$MAX_TOKENS"
 for off in $OFFSETS; do
 for rep in $(seq 1 "$REPEATS"); do
   arms=$ARMS
@@ -259,7 +263,7 @@ for rep in $(seq 1 "$REPEATS"); do
     watcher=$!
     kubectl -n $NS delete job "$job" --ignore-not-found >/dev/null
     JOB=$job ARM=$arm TARGET=http://router-epp:8081 WORKLOAD=$WORKLOAD REQUESTS=$REQUESTS CONCURRENCY=$CONCURRENCY \
-      SEED=$rep HOT_OFFSET=$off MODEL=$MODEL MAX_TOKENS=$MAX_TOKENS RATE=$RATE \
+      SEED=$rep HOT_OFFSET=$off MODEL=$MODEL MAX_TOKENS=$MAX_TOKENS RATE=$RATE ARRIVAL_CV=$ARRIVAL_CV DOCS=$DOCS ZIPF_S=$ZIPF_S ZIPF_Q=$ZIPF_Q \
       PROMPTS=$PROMPTS LAYOUT=$LAYOUT WORDING=$WORDING PREAMBLE_WORDS=$PREAMBLE_WORDS DOC_WORDS=$DOC_WORDS \
       CONTEXT_HEADER=$CONTEXT_HEADER envsubst < "$SIM/loadgen-job.yaml.tpl" |
       sed "s/namespace: ilo-sim/namespace: $NS/" | kubectl apply -f - >/dev/null

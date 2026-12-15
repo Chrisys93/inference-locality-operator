@@ -19,6 +19,11 @@ CONCURRENCY=${CONCURRENCY:-16}
 WORKLOAD=${WORKLOAD:-zipf}
 OFFSETS=${OFFSETS:-"1 8"}
 JOB_TIMEOUT=${JOB_TIMEOUT:-1200s}
+RATE=${RATE:-}              # requests/s, open loop; empty = closed loop at CONCURRENCY
+ARRIVAL_CV=${ARRIVAL_CV:-}  # open loop: empty or 1 = Poisson; e.g. 1.9 = bursty (Gamma gaps, same mean)
+DOCS=${DOCS:-}              # documents in the catalogue; empty = 32
+ZIPF_S=${ZIPF_S:-}          # Zipf exponent; empty = 1.2
+ZIPF_Q=${ZIPF_Q:-}          # Zipf-Mandelbrot offset (flattens the head); empty = 0
 
 mkdir -p "$OUT"
 LOG="$OUT/run.log"
@@ -82,7 +87,7 @@ watch_status() {
   done
 }
 
-log "start: repeats=$REPEATS offsets=[$OFFSETS] requests=$REQUESTS concurrency=$CONCURRENCY workload=$WORKLOAD"
+log "start: repeats=$REPEATS offsets=[$OFFSETS] requests=$REQUESTS concurrency=$CONCURRENCY workload=$WORKLOAD rate=${RATE:-closed} arrival_cv=${ARRIVAL_CV:-1} docs=${DOCS:-32} zipf_s=${ZIPF_S:-1.2} zipf_q=${ZIPF_Q:-0}"
 for off in $OFFSETS; do
 for rep in $(seq 1 "$REPEATS"); do
   if (( rep % 2 )); then arms="index load"; else arms="load index"; fi
@@ -96,7 +101,8 @@ for rep in $(seq 1 "$REPEATS"); do
     watcher=$!
     kubectl -n $NS delete job "$job" --ignore-not-found >/dev/null
     JOB=$job ARM="R2-$arm" TARGET=http://router-epp:8081 WORKLOAD=$WORKLOAD REQUESTS=$REQUESTS \
-      CONCURRENCY=$CONCURRENCY SEED=$rep HOT_OFFSET=$off envsubst < "$HERE/loadgen-job.yaml.tpl" |
+      CONCURRENCY=$CONCURRENCY SEED=$rep HOT_OFFSET=$off RATE=$RATE ARRIVAL_CV=$ARRIVAL_CV DOCS=$DOCS ZIPF_S=$ZIPF_S \
+      ZIPF_Q=$ZIPF_Q envsubst < "$HERE/loadgen-job.yaml.tpl" |
       kubectl apply -f - >/dev/null
     if kubectl -n $NS wait --for=condition=complete job/"$job" --timeout=$JOB_TIMEOUT >/dev/null; then
       kubectl -n $NS logs job/"$job" > "$OUT/$job.jsonl"
