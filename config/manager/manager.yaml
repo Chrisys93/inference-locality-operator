@@ -21,7 +21,14 @@ spec:
     matchLabels:
       control-plane: controller-manager
       app.kubernetes.io/name: inference-locality-operator
+  # One replica without leader election: on a single-node cluster whose node stalls (WSL under memory pressure) the
+  # lease could not be renewed in time and the manager exited with "leader election lost" (131 restarts in 20 days,
+  # 2026-12-15), losing in-flight reconciles and its log. Recreate keeps a second pod from ever running beside the
+  # first during an upgrade, which is what leader election guaranteed here. For several replicas, add --leader-elect
+  # back (the Role and RoleBinding for leases are still installed) and drop the Recreate strategy.
   replicas: 1
+  strategy:
+    type: Recreate
   template:
     metadata:
       annotations:
@@ -61,7 +68,6 @@ spec:
       - command:
         - /manager
         args:
-          - --leader-elect
           - --health-probe-bind-address=:8081
         image: controller:latest
         name: manager
