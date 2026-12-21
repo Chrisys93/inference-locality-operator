@@ -180,9 +180,12 @@ def shared_prefix(a: np.ndarray, b: np.ndarray) -> int:
 # ---------------------------------------------------------------- the replay
 
 def run(replicas: int, capacity: int, window_h: float = 24.0, copies: int = 1, seed: int = 0, data=None,
-        restart_h: float = 0.0) -> dict:
+        restart_h: float = 0.0, on_request=None) -> dict:
     """Every session `copies` times (each copy its own cache keys), each copy starting at a seeded uniform offset in
-    [0, window_h). Load is reported as measured (requests and prompt tokens in flight over the window), not set."""
+    [0, window_h). Load is reported as measured (requests and prompt tokens in flight over the window), not set.
+
+    on_request, if given, is called for every request before it is admitted, with (now, row index, session copy, keys,
+    resident prefix tokens, pools). It must only read: switch_points.py uses it to record what each policy would see."""
     rows, blocks, offs, models = data or load()
     n_sess = int(rows[:, 0].max()) + 1
     n_req = len(rows)
@@ -302,6 +305,8 @@ def run(replicas: int, capacity: int, window_h: float = 24.0, copies: int = 1, s
             acc["switch_stay_warm"] += stay >= 0.5 * n_in
             acc["switch_stay_shared"] += shared
 
+        if on_request is not None:
+            on_request(now, i, s, keys, truth, pools)
         rep = pools[m][best]
         rep.admit(keys)
         seq += 1
