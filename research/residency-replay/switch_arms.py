@@ -9,6 +9,8 @@ Arms (each decides hold or switch at every point):
                   later turn wrote it again; this arm removes that, to keep it apart from eviction
   warm+resid.     warm, with the resident prefix in place of the whole prompt, age 0
   warm+res.+turns the same, told the stream's true remaining turns (within the horizon)
+  rate            warm, with the prefix discounted by the evicted share measured from earlier receipts (turns whose
+                  prompt grew: the receipt's prefix minus what the next answer read); no residency signal
   policy          the cost terms of #8533's session policy (pkg/sessionpolicy, Decide), from the same receipt: warm
                   share = the last answer's cached / prompt tokens, within its TTL; guardrails and margin not applied
   policy+resid.   the same, with the warm share set to what is resident now, age 0
@@ -38,7 +40,7 @@ import numpy as np
 
 HERE = pathlib.Path(__file__).resolve().parent
 GO = HERE / "switch-runs" / "cacheswitch_eval"
-ARMS = ("hold", "switch", "main", "residency", "warm", "warm+resid.", "warm+res.+turns", "policy", "policy+resid.",
+ARMS = ("hold", "switch", "main", "residency", "warm", "rate", "warm+resid.", "warm+res.+turns", "policy", "policy+resid.",
         "oracle")
 SESSIONS = 336
 # relative to A's prompt price: read, write, completion. api: reads 0.1, 5-minute writes 1.25; self: reads free, a miss
@@ -72,6 +74,21 @@ def outcomes(z, a: dict, b: dict, horizon: int, b_always_warm: bool = False):
     return hold, switch, turns
 
 
+def eviction_rate(z) -> np.ndarray:
+    """Per point, the evicted share measured on the turns before it (#5442, sohom-cs): over earlier points whose
+    prompt grew (an edited or compacted prompt also lowers the reads), the receipt's prefix minus what the next answer
+    read, over the receipt's prefix. Measured from receipts alone; one model here, so one rate."""
+    exp, res = z["pt_receipt_prefix"], np.minimum(z["pt_resident"], z["pt_receipt_prefix"])
+    grown = z["pt_in"] >= exp
+    order = np.argsort(z["rec_t"][z["pt_i"]], kind="stable")
+    num = np.where(grown, np.maximum(exp - res, 0), 0)[order]
+    den = np.where(grown, exp, 0)[order]
+    cn, cd = np.cumsum(num) - num, np.cumsum(den) - den           # strictly earlier points
+    out = np.empty(len(exp))
+    out[order] = np.divide(cn, cd, out=np.zeros_like(cn), where=cd > 0)
+    return out
+
+
 def receipts(z, arm: str, writes_reported: bool):
     """(prompt, cached, write, age) of the receipt each arm gives the function."""
     prompt, n = z["pt_receipt_prefix"], len(z["pt_i"])
@@ -85,6 +102,8 @@ def receipts(z, arm: str, writes_reported: bool):
         return prompt, prompt, zero, z["pt_age"]
     if arm == "policy":
         return prompt, np.minimum(z["pt_receipt_cached"], prompt), zero, z["pt_age"]
+    if arm == "rate":
+        return prompt, prompt * (1 - eviction_rate(z)), zero, z["pt_age"]
     if arm == "policy+resid.":
         return prompt, resident, zero, zero
     return resident, resident, zero, zero                        # warm+resid.
@@ -109,7 +128,7 @@ def go_decide(z, a: dict, b: dict, ttl: int, arm: str, turns=None, writes_report
 
 def decide(z, kind, a, b, ttl, hold, switch, turns) -> dict:
     n, w = len(hold), kind == "api"
-    d = {k: go_decide(z, a, b, ttl, k, None, w) for k in ("main", "residency", "warm", "warm+resid.", "policy",
+    d = {k: go_decide(z, a, b, ttl, k, None, w) for k in ("main", "residency", "warm", "rate", "warm+resid.", "policy",
                                                          "policy+resid.")}
     return {"hold": np.zeros(n, bool), "switch": np.ones(n, bool), **d,
             "warm+res.+turns": go_decide(z, a, b, ttl, "warm+resid.", turns, w), "oracle": switch < hold}
